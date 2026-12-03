@@ -1,5 +1,5 @@
 import { command, arg, flag, summary } from 'paparam'
-import { capture } from '../lib/snapshot.js'
+import { recapture } from '../lib/snapshot.js'
 import { bold, cyan, yellow, gray, green } from '../lib/color.js'
 import {
   activeSession,
@@ -7,7 +7,7 @@ import {
   getSessionStashDir,
   registerRepo
 } from '../lib/sessions.js'
-import { makeRepoSlug, deleteStash } from '../lib/storage.js'
+import { makeRepoSlug } from '../lib/storage.js'
 import { getRepoRoot } from '../lib/git.js'
 import { initStorageDir } from '../lib/config.js'
 
@@ -16,6 +16,7 @@ export const stashCmd = command(
   summary('Save current dev context to a named session (default: "default")'),
   arg('[name]', 'Session name (default: "default")'),
   flag('--deep', 'Also capture modified files in transitively linked deps'),
+  flag('--force', 'Replace parked changes already saved for this repo in the session'),
   (cmd) => {
     initStorageDir(cmd)
     try {
@@ -24,13 +25,15 @@ export const stashCmd = command(
       const slug = makeRepoSlug(repoRoot)
       const stashDir = getSessionStashDir(name, slug)
 
-      deleteStash(stashDir)
-      const { meta } = capture(slug, repoRoot, stashDir, name, {
+      const { meta } = recapture(slug, repoRoot, stashDir, name, {
         clean: true,
-        deep: !!cmd.flags.deep
+        deep: !!cmd.flags.deep,
+        force: !!cmd.flags.force,
+        onSaved: () => {
+          registerRepo(name, slug, repoRoot)
+          setActiveSession(name)
+        }
       })
-      registerRepo(name, slug, repoRoot)
-      setActiveSession(name)
 
       console.log(`\n  ${green('↓')} ${bold('Stashed')} ${cyan(name)}`)
       console.log(`    ${gray('branch')}    ${yellow(meta.branch)}`)

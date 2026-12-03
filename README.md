@@ -26,7 +26,7 @@ npm link
 
 ```sh
 # Core
-wrn stash [name]       # save context and clean working directory
+wrn stash [name]       # save context and clean working directory (--force to replace parked changes)
 wrn pop [name]         # restore and delete session
 wrn apply [name]       # restore without deleting
 wrn swap <name>        # save current session, switch to another

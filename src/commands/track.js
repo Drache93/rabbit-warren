@@ -1,7 +1,7 @@
 import path from 'node:path'
 import { command, arg, summary } from 'paparam'
-import { capture } from '../lib/snapshot.js'
-import { makeRepoSlug, deleteStash } from '../lib/storage.js'
+import { recapture } from '../lib/snapshot.js'
+import { makeRepoSlug } from '../lib/storage.js'
 import { getRepoRoot } from '../lib/git.js'
 import { bold, cyan, green, gray, dim } from '../lib/color.js'
 import {
@@ -38,8 +38,7 @@ export const trackCmd = command(
       if (repoRoot) {
         const slug = makeRepoSlug(repoRoot)
         const stashDir = getSessionStashDir(session, slug)
-        deleteStash(stashDir)
-        capture(slug, repoRoot, stashDir, session, { clean: false })
+        recapture(slug, repoRoot, stashDir, session, { clean: false })
         registerRepo(session, slug, repoRoot)
         console.log(
           `\n  ${green('+')} ${bold('Tracking repo')} ${cyan(slug)} ${gray('in')} ${cyan(session)}\n`

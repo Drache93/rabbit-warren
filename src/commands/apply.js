@@ -1,14 +1,9 @@
 import { command, arg, summary } from 'paparam'
-import { restore } from '../lib/snapshot.js'
-import { bold, cyan, yellow, gray, green, red } from '../lib/color.js'
+import { restoreSession } from '../lib/snapshot.js'
+import { bold, cyan, gray, green } from '../lib/color.js'
 import { initStorageDir } from '../lib/config.js'
-import {
-  activeSession,
-  setActiveSession,
-  readSession,
-  getSessionStashDir,
-  restoreExtras
-} from '../lib/sessions.js'
+import { activeSession, setActiveSession, readSession } from '../lib/sessions.js'
+import { printRestoreResults } from '../lib/report.js'
 
 export const applyCmd = command(
   'apply',
@@ -31,22 +26,12 @@ export const applyCmd = command(
 
       console.log(`\n  ${green('↑')} ${bold('Applying session')} ${cyan(name)}\n`)
 
-      for (const { repoSlug, repoPath } of Object.values(session.repos)) {
-        const stashDir = getSessionStashDir(name, repoSlug)
-        try {
-          const { meta, switched } = restore(null, repoPath, stashDir, { keep: true })
-          console.log(
-            `    ${cyan(repoSlug)}  ${yellow(meta.branch)}${switched ? gray(' (switched)') : ''}`
-          )
-        } catch (err) {
-          console.log(`    ${cyan(repoSlug)}  ${red('!')} ${gray(err.message)}`)
-        }
-      }
-
-      restoreExtras(name, { keep: true })
+      const res = restoreSession(name, { keep: true })
+      printRestoreResults(res.results)
       setActiveSession(name)
 
       console.log()
+      if (res.failed) process.exitCode = 1
     } catch (err) {
       console.error(`\n  ${bold('\x1b[31mError:\x1b[0m')} ${err.message}\n`)
       process.exit(1)

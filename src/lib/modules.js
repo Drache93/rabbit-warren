@@ -2,8 +2,12 @@ import fs from 'node:fs'
 import path from 'node:path'
 
 const SKIP_DIRS = new Set(['.git', '.cache', 'node_modules'])
-const SKIP_PKG_DIRS = new Set([...SKIP_DIRS, 'bin'])
+// Inside packages, bin/ and nested node_modules hold real files too, and a stash
+// that reinstalls node_modules wipes them, so they must be captured.
+const SKIP_PKG_DIRS = new Set(['.git', '.cache'])
 const SKIP_EXTS = new Set(['.node'])
+
+export { SKIP_PKG_DIRS }
 
 export function walkFiles(dir, base, skipDirs = SKIP_DIRS) {
   const results = []
@@ -100,7 +104,7 @@ export function copyModifiedFiles(relPaths, nodeModulesPath, destDir) {
 
 export function restoreModifiedFiles(srcDir, nodeModulesPath) {
   if (!fs.existsSync(srcDir)) return
-  const files = walkFiles(srcDir, srcDir)
+  const files = walkFiles(srcDir, srcDir, SKIP_PKG_DIRS)
   for (const relPath of files) {
     const src = path.join(srcDir, relPath)
     const dest = path.join(nodeModulesPath, relPath)

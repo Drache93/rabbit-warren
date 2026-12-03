@@ -11,6 +11,7 @@ async function runTests() {
   await import('./sessions.js')
   await import('./snapshot.js')
   await import('./export-import.js')
+  await import('./safety.js')
 
   test.resume()
 }

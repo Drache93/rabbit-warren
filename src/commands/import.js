@@ -1,8 +1,9 @@
 import { command, arg, summary } from 'paparam'
-import { importSession, restore } from '../lib/snapshot.js'
-import { bold, cyan, yellow, gray, green, red } from '../lib/color.js'
+import { importSession, restoreSession } from '../lib/snapshot.js'
+import { bold, cyan, green } from '../lib/color.js'
 import { initStorageDir } from '../lib/config.js'
-import { getSessionStashDir } from '../lib/sessions.js'
+import { setActiveSession } from '../lib/sessions.js'
+import { printRestoreResults } from '../lib/report.js'
 
 export const importCmd = command(
   'import',
@@ -16,19 +17,13 @@ export const importCmd = command(
 
       console.log(`\n  ${green('↙')} ${bold('Imported session')} ${cyan(session.name)}\n`)
 
-      for (const { repoSlug, repoPath } of Object.values(session.repos)) {
-        const stashDir = getSessionStashDir(session.name, repoSlug)
-        try {
-          const { meta, switched } = restore(null, repoPath, stashDir)
-          console.log(
-            `    ${cyan(repoSlug)}  ${yellow(meta.branch)}${switched ? gray(' (switched)') : ''}`
-          )
-        } catch (err) {
-          console.log(`    ${cyan(repoSlug)}  ${red('!')} ${gray(err.message)}`)
-        }
-      }
+      // Applied, not popped: the imported snapshots stay until `wrn pop`/`wrn drop`
+      const res = restoreSession(session.name, { keep: true })
+      printRestoreResults(res.results)
+      setActiveSession(session.name)
 
       console.log()
+      if (res.failed) process.exitCode = 1
     } catch (err) {
       console.error(`\n  ${bold('\x1b[31mError:\x1b[0m')} ${err.message}\n`)
       process.exit(1)
