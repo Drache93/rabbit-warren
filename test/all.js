@@ -14,6 +14,7 @@ async function runTests() {
   await import('./safety.js')
   await import('./worktrees.js')
   await import('./modules-diff.js')
+  await import('./hardening.js')
 
   test.resume()
 }

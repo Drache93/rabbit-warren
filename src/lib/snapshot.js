@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
-import { execSync, spawnSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import {
   getRepoRoot,
   currentBranch,
@@ -38,10 +38,12 @@ import {
   readSession,
   writeSession,
   mostRecentSession,
-  restoreExtras
+  restoreExtras,
+  validateSessionName
 } from './sessions.js'
 import { captureVersions } from './lockfile.js'
 import { wrnError } from './errors.js'
+import { atomicCopy } from './fsutil.js'
 
 function findLockfile(repoRoot) {
   for (const name of ['package-lock.json', 'yarn.lock', 'pnpm-lock.yaml']) {
@@ -61,7 +63,7 @@ function copyEntry(src, dest) {
     fs.rmSync(dest, { force: true })
     fs.symlinkSync(fs.readlinkSync(src), dest)
   } else {
-    fs.copyFileSync(src, dest)
+    atomicCopy(src, dest)
   }
 }
 
@@ -503,7 +505,8 @@ export function recapture(
     try {
       cleanWorkingDirectory(res.repoRoot, res.links, res.modified)
     } catch (err) {
-      throw new Error(
+      throw wrnError(
+        'CLEAN_FAILED',
         `Stash saved, but cleaning the working directory failed: ${err.message.trim()}\n` +
           'Your changes are safe in the session. Finish cleaning by hand (e.g. `npm i`).'
       )
@@ -559,7 +562,7 @@ export function exportSession(sessionName, outputPath) {
   let name
 
   if (sessionName) {
-    name = sessionName
+    name = validateSessionName(sessionName)
     if (!fs.existsSync(path.join(sessionsDir, name))) throw new Error(`Session "${name}" not found`)
   } else {
     const session = mostRecentSession()
@@ -568,7 +571,7 @@ export function exportSession(sessionName, outputPath) {
   }
 
   const out = outputPath || path.join(process.cwd(), `${name}.wrn.tar.gz`)
-  execSync(`tar -czf "${out}" -C "${sessionsDir}" "${name}"`)
+  execFileSync('tar', ['-czf', out, '-C', sessionsDir, '--', name])
   return { name, outputPath: out }
 }
 
@@ -577,13 +580,14 @@ export function importSession(tarPath) {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wrn-import-'))
   let sessionName
   try {
-    execSync(`tar -xzf "${tarPath}" -C "${tempDir}"`)
-    const [extracted] = fs.readdirSync(tempDir)
-    sessionName = extracted
+    execFileSync('tar', ['-xzf', tarPath, '-C', tempDir])
+    const extracted = fs.readdirSync(tempDir)
+    if (extracted.length !== 1) throw new Error(`${tarPath} is not a wrn export`)
+    sessionName = validateSessionName(extracted[0])
     const destDir = path.join(sessionsDir, sessionName)
     if (fs.existsSync(destDir)) throw new Error(`Session "${sessionName}" already exists locally`)
     fs.mkdirSync(sessionsDir, { recursive: true })
-    fs.renameSync(path.join(tempDir, extracted), destDir)
+    fs.renameSync(path.join(tempDir, sessionName), destDir)
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true })
   }

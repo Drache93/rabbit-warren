@@ -76,7 +76,11 @@ export function installCommand(repoRoot) {
   ) {
     return 'bun install'
   }
-  return 'npm install'
+  // Without a package-lock.json, don't let the reinstall create one: it would
+  // be a new untracked file, and the restore would refuse the dirty checkout
+  return fs.existsSync(path.join(repoRoot, 'package-lock.json'))
+    ? 'npm install'
+    : 'npm install --no-package-lock'
 }
 
 // Applies cleanly when the checkout is at the snapshot's base commit. If the
