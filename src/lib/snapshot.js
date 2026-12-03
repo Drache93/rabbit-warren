@@ -23,7 +23,14 @@ import {
   walkFiles
 } from './modules.js'
 import { makeRepoSlug, readMeta, deleteStash } from './storage.js'
-import { getSessionsDir, getSessionStashDir, readSession, mostRecentSession } from './sessions.js'
+import {
+  getSessionsDir,
+  getSessionStashDir,
+  readSession,
+  writeSession,
+  mostRecentSession,
+  restoreExtras
+} from './sessions.js'
 import { captureVersions } from './lockfile.js'
 
 function findLockfile(repoRoot) {
@@ -104,6 +111,9 @@ export function capture(
     repoPath: repoRoot,
     repoSlug: slug,
     session,
+    // parked: the changes now live only in this snapshot (the working dir was
+    // cleaned). Overwriting a parked snapshot loses work, so recapture() refuses.
+    parked: clean,
     stats: {
       files: countChangedFiles(patch),
       untracked: untracked.length,
@@ -204,9 +214,82 @@ export function restore(_stashName, cwd = process.cwd(), stashDir, { keep = fals
     }
   }
 
-  if (!keep) deleteStash(dir)
+  if (keep) {
+    // The working dir now holds this state again, so recapturing over it is safe
+    meta.parked = false
+    fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify(meta, null, 2))
+  } else {
+    deleteStash(dir)
+  }
 
   return { name: meta.name, meta, switched }
+}
+
+// Restore every repo in a session. Without `keep`, a repo's snapshot is only
+// removed once it restored successfully, and the session itself is only
+// removed when nothing is left in it. Failed repos stay parked and retryable.
+export function restoreSession(name, { keep = false } = {}) {
+  const session = readSession(name)
+  if (!session) throw new Error(`Session "${name}" not found`)
+
+  const results = []
+  for (const repo of Object.values(session.repos)) {
+    const stashDir = getSessionStashDir(name, repo.repoSlug)
+    try {
+      const { meta, switched } = restore(null, repo.repoPath, stashDir, { keep })
+      results.push({ ...repo, ok: true, branch: meta.branch, switched })
+      if (!keep) delete session.repos[repo.repoSlug]
+    } catch (err) {
+      results.push({ ...repo, ok: false, error: err.message })
+    }
+  }
+
+  restoreExtras(name, { keep })
+  if (!keep) session.extras = []
+
+  const failed = results.filter((r) => !r.ok)
+  let removed = false
+  if (!keep) {
+    if (failed.length === 0) {
+      fs.rmSync(path.join(getSessionsDir(), name), { recursive: true, force: true })
+      removed = true
+    } else {
+      writeSession(session)
+    }
+  }
+
+  return { name, results, failed: failed.length, removed }
+}
+
+export function isParked(stashDir) {
+  if (!fs.existsSync(stashDir)) return false
+  try {
+    // Snapshots from before the flag existed are treated as parked to be safe
+    return readMeta(stashDir).parked !== false
+  } catch {
+    return true
+  }
+}
+
+// Capture into stashDir, replacing an existing snapshot only when that cannot
+// lose work. The new snapshot is written next to the old one and swapped in,
+// so a failed capture leaves the previous snapshot intact.
+export function recapture(stashName, cwd, stashDir, session, { clean, deep, force = false } = {}) {
+  if (isParked(stashDir) && !force) {
+    throw new Error(
+      `Session "${session}" already holds parked changes for this repo that are not in the ` +
+        'working directory. Restore them first (wrn pop / wrn apply), or pass --force to discard them.'
+    )
+  }
+  const tmpDir = `${stashDir}.new-${Date.now()}`
+  try {
+    const res = capture(stashName, cwd, tmpDir, session, { clean, deep })
+    deleteStash(stashDir)
+    fs.renameSync(tmpDir, stashDir)
+    return { ...res, dir: stashDir }
+  } finally {
+    deleteStash(tmpDir)
+  }
 }
 
 export function inspect(stashDir) {

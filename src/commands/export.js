@@ -1,5 +1,5 @@
 import { command, arg, flag, summary } from 'paparam'
-import { exportSession, capture } from '../lib/snapshot.js'
+import { exportSession, capture, recapture, isParked } from '../lib/snapshot.js'
 import { bold, cyan, gray, green } from '../lib/color.js'
 import { initStorageDir } from '../lib/config.js'
 import { activeSession, readSession, getSessionStashDir, deleteSession } from '../lib/sessions.js'
@@ -30,13 +30,14 @@ export const exportCmd = command(
         } else {
           for (const { repoSlug, repoPath } of Object.values(session.repos)) {
             const stashDir = getSessionStashDir(name, repoSlug)
-            deleteStash(stashDir)
-            capture(repoSlug, repoPath, stashDir, name, { clean: false })
+            // A parked snapshot already is the current state of that repo
+            if (isParked(stashDir)) continue
+            recapture(repoSlug, repoPath, stashDir, name, { clean: false })
           }
         }
 
         const { outputPath } = exportSession(name, cmd.args.output)
-        deleteSession(name)
+        if (!session) deleteSession(name)
 
         console.log(
           `\n  ${green('↗')} ${bold('Exported')} ${cyan(name)} ${gray('(snapshot not kept)')}`

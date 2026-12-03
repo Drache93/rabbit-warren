@@ -15,7 +15,11 @@ export function currentBranch(cwd) {
 }
 
 export function capturePatch(repoRoot) {
-  return execSync('git diff HEAD', { cwd: repoRoot, encoding: 'utf8' })
+  return execSync('git diff HEAD --binary', {
+    cwd: repoRoot,
+    encoding: 'utf8',
+    maxBuffer: 1024 * 1024 * 1024
+  })
 }
 
 export function captureUntracked(repoRoot) {

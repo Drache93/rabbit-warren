@@ -1,5 +1,5 @@
 import { command, arg, summary } from 'paparam'
-import { capture, restore } from '../lib/snapshot.js'
+import { recapture, restore } from '../lib/snapshot.js'
 import { bold, cyan, yellow, gray, green, red } from '../lib/color.js'
 import { initStorageDir } from '../lib/config.js'
 import {
@@ -8,7 +8,6 @@ import {
   readSession,
   getSessionStashDir
 } from '../lib/sessions.js'
-import { deleteStash } from '../lib/storage.js'
 
 export const swapCmd = command(
   'swap',
@@ -40,9 +39,8 @@ export const swapCmd = command(
       if (currentSession) {
         for (const { repoSlug, repoPath } of Object.values(currentSession.repos)) {
           const stashDir = getSessionStashDir(current, repoSlug)
-          deleteStash(stashDir)
           try {
-            capture(repoSlug, repoPath, stashDir, current, { clean: true })
+            recapture(repoSlug, repoPath, stashDir, current, { clean: true })
             console.log(`    ${gray('saved')}    ${cyan(repoSlug)}`)
           } catch (err) {
             console.log(`    ${red('!')} ${gray(err.message)}`)
