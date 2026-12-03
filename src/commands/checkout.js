@@ -9,11 +9,10 @@ import { readMeta } from '../lib/storage.js'
 import { walkFiles } from '../lib/modules.js'
 
 function applyPatchForPath(patch, repoRoot, relPath) {
-  if (!patch.trim()) return false
-  const result = spawnSync('git', ['apply', `--include=${relPath}`], {
+  if (!patch.length) return false
+  const result = spawnSync('git', ['apply', '--binary', `--include=${relPath}`], {
     cwd: repoRoot,
-    input: patch,
-    encoding: 'utf8'
+    input: patch
   })
   return result.status === 0
 }
@@ -46,7 +45,7 @@ export const checkoutCmd = command(
 
         if (relPath.startsWith('..')) continue
 
-        const patch = fs.readFileSync(path.join(stashDir, 'git.patch'), 'utf8')
+        const patch = fs.readFileSync(path.join(stashDir, 'git.patch'))
         const patchApplied = applyPatchForPath(patch, repoPath, relPath)
 
         const untrackedDir = path.join(stashDir, 'untracked')

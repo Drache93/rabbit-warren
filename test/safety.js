@@ -29,8 +29,11 @@ const write = (f, v) => fs.writeFileSync(path.join(repoDir, f), v)
 function stash(session, opts = {}) {
   const slug = makeRepoSlug(repoDir)
   const stashDir = getSessionStashDir(session, slug)
-  const res = recapture(slug, repoDir, stashDir, session, { clean: true, ...opts })
-  registerRepo(session, slug, repoDir)
+  const res = recapture(slug, repoDir, stashDir, session, {
+    clean: true,
+    onSaved: () => registerRepo(session, slug, repoDir),
+    ...opts
+  })
   return { ...res, stashDir }
 }
 
@@ -113,6 +116,108 @@ test('tracking without cleaning cannot clobber a parked snapshot', (t) => {
   restoreSession('tracked')
   t.is(read('app.js').toString(), 'parked')
   execSync('git checkout -- .', { cwd: repoDir })
+})
+
+function fakeNpm(exitCode) {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'wrn-fake-npm-'))
+  fs.writeFileSync(path.join(bin, 'npm'), `#!/bin/sh\nexit ${exitCode}\n`, { mode: 0o755 })
+  const prev = process.env.PATH
+  process.env.PATH = bin + path.delimiter + prev
+  return () => {
+    process.env.PATH = prev
+    fs.rmSync(bin, { recursive: true, force: true })
+  }
+}
+
+// Installs files into node_modules, then waits: wrn counts a module file as
+// edited when it changed more than 2s after it was created.
+async function installModules(...rels) {
+  const files = rels.map((rel) => path.join(repoDir, 'node_modules', rel))
+  for (const file of files) {
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, 'orig')
+  }
+  await new Promise((resolve) => setTimeout(resolve, 2100))
+  return files
+}
+
+test('a stash whose cleanup fails keeps the snapshot', async (t) => {
+  fs.writeFileSync(path.join(repoDir, '.gitignore'), 'node_modules\n')
+  execSync('git add .gitignore && git commit -m ignore', { cwd: repoDir })
+  write('app.js', 'work')
+  const [mod] = await installModules('foo/index.js')
+  fs.writeFileSync(mod, 'edited')
+  const restoreNpm = fakeNpm(1)
+  let stashDir
+  try {
+    t.exception(() => stash('npmfail'), /Stash saved/)
+    stashDir = getSessionStashDir('npmfail', makeRepoSlug(repoDir))
+  } finally {
+    restoreNpm()
+  }
+  t.ok(fs.existsSync(path.join(stashDir, 'git.patch')), 'snapshot on disk')
+  restoreSession('npmfail')
+  t.is(read('app.js').toString(), 'work')
+  execSync('git checkout -- .', { cwd: repoDir })
+  fs.rmSync(path.join(repoDir, 'node_modules'), { recursive: true, force: true })
+})
+
+test('untracked files with odd names and symlinks survive', (t) => {
+  write('café ü.txt', 'accent')
+  write('"quoted".txt', 'q')
+  fs.symlinkSync('does-not-exist', path.join(repoDir, 'dangling'))
+  stash('untracked')
+  t.absent(fs.existsSync(path.join(repoDir, 'café ü.txt')), 'cleaned')
+  restoreSession('untracked')
+  t.is(read('café ü.txt').toString(), 'accent')
+  t.is(read('"quoted".txt').toString(), 'q')
+  t.is(fs.readlinkSync(path.join(repoDir, 'dangling')), 'does-not-exist')
+  execSync('git clean -fd', { cwd: repoDir })
+})
+
+test('non-UTF-8 text round-trips byte for byte', (t) => {
+  write('latin1.txt', Buffer.from('caf\xe9\n', 'latin1'))
+  execSync('git add . && git commit -m latin1', { cwd: repoDir })
+  const edited = Buffer.from('caf\xe9 cr\xe8me\n', 'latin1')
+  write('latin1.txt', edited)
+  stash('latin1')
+  restoreSession('latin1')
+  t.alike(read('latin1.txt'), edited)
+  execSync('git checkout -- .', { cwd: repoDir })
+})
+
+test('user diff config does not break the patch', (t) => {
+  execSync('git config diff.noprefix true && git config color.diff always', { cwd: repoDir })
+  write('app.js', 'noprefix')
+  stash('config')
+  restoreSession('config')
+  t.is(read('app.js').toString(), 'noprefix')
+  execSync('git config --unset diff.noprefix && git config --unset color.diff', { cwd: repoDir })
+  execSync('git checkout -- .', { cwd: repoDir })
+})
+
+test('stashing a clean repo twice is allowed', (t) => {
+  stash('clean')
+  t.execution(() => stash('clean'))
+})
+
+test('edits in bin/ and nested node_modules are captured', async (t) => {
+  const [a, b, c] = await installModules(
+    'foo/index.js',
+    'foo/bin/cli.js',
+    'foo/node_modules/bar/x.js'
+  )
+  for (const f of [a, b, c]) fs.writeFileSync(f, 'edited')
+  const restoreNpm = fakeNpm(0)
+  try {
+    stash('nested')
+  } finally {
+    restoreNpm()
+  }
+  t.absent(fs.existsSync(c), 'node_modules was reinstalled')
+  restoreSession('nested')
+  for (const f of [a, b, c]) t.is(fs.readFileSync(f, 'utf8'), 'edited')
+  fs.rmSync(path.join(repoDir, 'node_modules'), { recursive: true, force: true })
 })
 
 hook(() => {

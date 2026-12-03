@@ -28,10 +28,12 @@ export const stashCmd = command(
       const { meta } = recapture(slug, repoRoot, stashDir, name, {
         clean: true,
         deep: !!cmd.flags.deep,
-        force: !!cmd.flags.force
+        force: !!cmd.flags.force,
+        onSaved: () => {
+          registerRepo(name, slug, repoRoot)
+          setActiveSession(name)
+        }
       })
-      registerRepo(name, slug, repoRoot)
-      setActiveSession(name)
 
       console.log(`\n  ${green('↓')} ${bold('Stashed')} ${cyan(name)}`)
       console.log(`    ${gray('branch')}    ${yellow(meta.branch)}`)

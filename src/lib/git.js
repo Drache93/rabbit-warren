@@ -1,4 +1,4 @@
-import { execSync, spawnSync } from 'node:child_process'
+import { execSync, execFileSync, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 
@@ -14,20 +14,35 @@ export function currentBranch(cwd) {
   return execSync('git rev-parse --abbrev-ref HEAD', { cwd, encoding: 'utf8' }).trim()
 }
 
+// The patch is kept as raw bytes: decoding it would corrupt files that are not
+// UTF-8. The flags pin the format so user config (diff.noprefix, external diff
+// tools, textconv, color) can't produce a patch that `git apply` rejects.
 export function capturePatch(repoRoot) {
-  return execSync('git diff HEAD --binary', {
+  return execFileSync(
+    'git',
+    [
+      'diff',
+      'HEAD',
+      '--binary',
+      '--no-ext-diff',
+      '--no-textconv',
+      '--no-color',
+      '--no-relative',
+      '--src-prefix=a/',
+      '--dst-prefix=b/'
+    ],
+    { cwd: repoRoot, maxBuffer: 1024 * 1024 * 1024 }
+  )
+}
+
+// -z: names come back verbatim, not quoted (non-ASCII, spaces, quotes)
+export function captureUntracked(repoRoot) {
+  const out = execFileSync('git', ['ls-files', '-z', '--others', '--exclude-standard'], {
     cwd: repoRoot,
     encoding: 'utf8',
     maxBuffer: 1024 * 1024 * 1024
   })
-}
-
-export function captureUntracked(repoRoot) {
-  const out = execSync('git ls-files --others --exclude-standard', {
-    cwd: repoRoot,
-    encoding: 'utf8'
-  })
-  return out.split('\n').filter(Boolean)
+  return out.split('\0').filter(Boolean)
 }
 
 export function cleanWorkingDirectory(repoRoot, links, modified) {
@@ -36,12 +51,12 @@ export function cleanWorkingDirectory(repoRoot, links, modified) {
   execSync('git clean -fd', { cwd: repoRoot, encoding: 'utf8' })
   if (!modified.length) return
   fs.rmSync(path.join(repoRoot, 'node_modules'), { recursive: true, force: true })
-  execSync('npm i', { cwd: repoRoot, encoding: 'utf8' })
+  execSync('npm i', { cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
 }
 
 export function applyPatch(patch, repoRoot) {
-  if (!patch.trim()) return
-  const result = spawnSync('git', ['apply'], {
+  if (!patch.length) return
+  const result = spawnSync('git', ['apply', '--binary'], {
     cwd: repoRoot,
     input: patch,
     encoding: 'utf8'
@@ -83,6 +98,7 @@ export function inspectPatch(patch) {
 }
 
 export function countChangedFiles(patch) {
+  if (Buffer.isBuffer(patch)) patch = patch.toString('latin1')
   return (patch.match(/^diff --git /gm) || []).length
 }
 

@@ -20,7 +20,8 @@ import {
   captureModified,
   copyModifiedFiles,
   restoreModifiedFiles,
-  walkFiles
+  walkFiles,
+  SKIP_PKG_DIRS
 } from './modules.js'
 import { makeRepoSlug, readMeta, deleteStash } from './storage.js'
 import {
@@ -41,25 +42,46 @@ function findLockfile(repoRoot) {
   return null
 }
 
-function copyUntrackedFiles(files, repoRoot, destDir) {
-  for (const relPath of files) {
-    const src = path.join(repoRoot, relPath)
-    const dest = path.join(destDir, relPath)
-    fs.mkdirSync(path.dirname(dest), { recursive: true })
-    try {
-      fs.copyFileSync(src, dest)
-    } catch {}
+// Copies a file or symlink (dangling ones included). Anything that can't be
+// copied aborts the stash: the working dir is cleaned afterwards, so a skipped
+// file would be lost.
+function copyEntry(src, dest) {
+  fs.mkdirSync(path.dirname(dest), { recursive: true })
+  const st = fs.lstatSync(src)
+  if (st.isSymbolicLink()) {
+    fs.rmSync(dest, { force: true })
+    fs.symlinkSync(fs.readlinkSync(src), dest)
+  } else {
+    fs.copyFileSync(src, dest)
   }
 }
 
-function restoreUntrackedFiles(srcDir, repoRoot) {
-  if (!fs.existsSync(srcDir)) return
-  const files = walkFiles(srcDir, srcDir)
+function copyUntrackedFiles(files, repoRoot, destDir) {
   for (const relPath of files) {
-    const src = path.join(srcDir, relPath)
-    const dest = path.join(repoRoot, relPath)
-    fs.mkdirSync(path.dirname(dest), { recursive: true })
-    fs.copyFileSync(src, dest)
+    copyEntry(path.join(repoRoot, relPath), path.join(destDir, relPath))
+  }
+}
+
+// Files and symlinks under dir, relative to it
+export function walkEntries(dir, base = dir) {
+  const out = []
+  let entries
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true })
+  } catch {
+    return out
+  }
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name)
+    if (entry.isDirectory()) out.push(...walkEntries(full, base))
+    else out.push(path.relative(base, full))
+  }
+  return out
+}
+
+function restoreUntrackedFiles(srcDir, repoRoot) {
+  for (const relPath of walkEntries(srcDir)) {
+    copyEntry(path.join(srcDir, relPath), path.join(repoRoot, relPath))
   }
 }
 
@@ -83,7 +105,7 @@ export function capture(
   cwd = process.cwd(),
   stashDir,
   session = null,
-  { clean = true, deep = false } = {}
+  { clean = true, deep = false, parked = clean } = {}
 ) {
   const repoRoot = getRepoRoot(cwd)
   const branch = currentBranch(repoRoot)
@@ -113,7 +135,8 @@ export function capture(
     session,
     // parked: the changes now live only in this snapshot (the working dir was
     // cleaned). Overwriting a parked snapshot loses work, so recapture() refuses.
-    parked: clean,
+    // A snapshot of a clean repo holds nothing to lose.
+    parked: parked && (patch.length > 0 || untracked.length > 0 || modified.length > 0),
     stats: {
       files: countChangedFiles(patch),
       untracked: untracked.length,
@@ -168,7 +191,7 @@ export function capture(
 
   if (clean) cleanWorkingDirectory(repoRoot, links, modified)
 
-  return { name, meta, dir, slug }
+  return { name, meta, dir, slug, repoRoot, links, modified }
 }
 
 export function restore(_stashName, cwd = process.cwd(), stashDir, { keep = false } = {}) {
@@ -189,8 +212,8 @@ export function restore(_stashName, cwd = process.cwd(), stashDir, { keep = fals
   const switched = meta.branch !== currentBranchName
   if (switched) checkoutBranch(meta.branch, repoRoot)
 
-  const patch = fs.readFileSync(path.join(dir, 'git.patch'), 'utf8')
-  if (patch.trim()) applyPatch(patch, repoRoot)
+  const patch = fs.readFileSync(path.join(dir, 'git.patch'))
+  applyPatch(patch, repoRoot)
 
   restoreUntrackedFiles(path.join(dir, 'untracked'), repoRoot)
 
@@ -274,21 +297,68 @@ export function isParked(stashDir) {
 // Capture into stashDir, replacing an existing snapshot only when that cannot
 // lose work. The new snapshot is written next to the old one and swapped in,
 // so a failed capture leaves the previous snapshot intact.
-export function recapture(stashName, cwd, stashDir, session, { clean, deep, force = false } = {}) {
+export function recapture(
+  stashName,
+  cwd,
+  stashDir,
+  session,
+  { clean, deep, force = false, onSaved = null } = {}
+) {
   if (isParked(stashDir) && !force) {
     throw new Error(
       `Session "${session}" already holds parked changes for this repo that are not in the ` +
         'working directory. Restore them first (wrn pop / wrn apply), or pass --force to discard them.'
     )
   }
+  removeLeftovers(stashDir)
   const tmpDir = `${stashDir}.new-${Date.now()}`
+  const oldDir = `${stashDir}.old-${Date.now()}`
+  let res
   try {
-    const res = capture(stashName, cwd, tmpDir, session, { clean, deep })
-    deleteStash(stashDir)
-    fs.renameSync(tmpDir, stashDir)
-    return { ...res, dir: stashDir }
-  } finally {
+    // Written in full before anything is cleaned or replaced
+    res = capture(stashName, cwd, tmpDir, session, { clean: false, parked: clean, deep })
+  } catch (err) {
     deleteStash(tmpDir)
+    throw err
+  }
+  // Never a moment without a complete snapshot on disk
+  if (fs.existsSync(stashDir)) fs.renameSync(stashDir, oldDir)
+  fs.renameSync(tmpDir, stashDir)
+  deleteStash(oldDir)
+  // e.g. register the repo in the session: must happen even if cleaning fails,
+  // or the snapshot is on disk but unreachable
+  if (onSaved) onSaved(res)
+
+  if (clean) {
+    try {
+      cleanWorkingDirectory(res.repoRoot, res.links, res.modified)
+    } catch (err) {
+      throw new Error(
+        `Stash saved, but cleaning the working directory failed: ${err.message.trim()}\n` +
+          'Your changes are safe in the session. Finish cleaning by hand (e.g. `npm i`).'
+      )
+    }
+  }
+  return { ...res, dir: stashDir }
+}
+
+// Temp dirs from a recapture that was interrupted (Ctrl-C, crash). A `.old-`
+// dir means the swap was cut short: if the snapshot itself is missing, put it back.
+function removeLeftovers(stashDir) {
+  const parent = path.dirname(stashDir)
+  const base = path.basename(stashDir)
+  let names
+  try {
+    names = fs.readdirSync(parent)
+  } catch {
+    return
+  }
+  for (const n of names) {
+    if (n.startsWith(base + '.old-') && !fs.existsSync(stashDir)) {
+      fs.renameSync(path.join(parent, n), stashDir)
+    } else if (n.startsWith(base + '.new-') || n.startsWith(base + '.old-')) {
+      deleteStash(path.join(parent, n))
+    }
   }
 }
 
@@ -304,10 +374,11 @@ export function inspect(stashDir) {
   stashed.links = JSON.parse(
     fs.readFileSync(path.join(stashDir, 'node_modules', 'links.json'), 'utf8')
   )
-  stashed.untracked = walkFiles(path.join(stashDir, 'untracked'), path.join(stashDir, 'untracked'))
+  stashed.untracked = walkEntries(path.join(stashDir, 'untracked'))
   stashed.modules = walkFiles(
     path.join(stashDir, 'node_modules', 'modified'),
-    path.join(stashDir, 'node_modules', 'modified')
+    path.join(stashDir, 'node_modules', 'modified'),
+    SKIP_PKG_DIRS
   )
 
   return { meta, stashed }

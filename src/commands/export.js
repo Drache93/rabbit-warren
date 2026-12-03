@@ -4,14 +4,15 @@ import { bold, cyan, gray, green } from '../lib/color.js'
 import { initStorageDir } from '../lib/config.js'
 import { activeSession, readSession, getSessionStashDir, deleteSession } from '../lib/sessions.js'
 import { makeRepoSlug, deleteStash } from '../lib/storage.js'
-import { getRepoRoot } from '../lib/git.js'
+import fs from 'node:fs'
+import { getRepoRoot, isWorkingDirClean } from '../lib/git.js'
 
 export const exportCmd = command(
   'export',
   summary('Export a session to a .wrn.tar.gz file'),
   arg('[name]', 'Session to export (default: most recent)'),
   arg('[output]', 'Output path (default: ./<name>.wrn.tar.gz)'),
-  flag('--current', 'Snapshot current state, export, then clean up (non-destructive)'),
+  flag('--current', 'Snapshot the current state first, without cleaning (non-destructive)'),
   (cmd) => {
     initStorageDir(cmd)
     try {
@@ -30,8 +31,17 @@ export const exportCmd = command(
         } else {
           for (const { repoSlug, repoPath } of Object.values(session.repos)) {
             const stashDir = getSessionStashDir(name, repoSlug)
-            // A parked snapshot already is the current state of that repo
-            if (isParked(stashDir)) continue
+            if (isParked(stashDir)) {
+              // The parked snapshot is that repo's only copy of its changes. If the
+              // checkout has new edits too, neither can replace the other.
+              if (fs.existsSync(repoPath) && !isWorkingDirClean(repoPath)) {
+                throw new Error(
+                  `${repoPath} has new changes, but session "${name}" also holds parked ` +
+                    'changes for it. Pop the session first, or export without --current.'
+                )
+              }
+              continue
+            }
             recapture(repoSlug, repoPath, stashDir, name, { clean: false })
           }
         }
@@ -40,7 +50,7 @@ export const exportCmd = command(
         if (!session) deleteSession(name)
 
         console.log(
-          `\n  ${green('↗')} ${bold('Exported')} ${cyan(name)} ${gray('(snapshot not kept)')}`
+          `\n  ${green('↗')} ${bold('Exported')} ${cyan(name)} ${gray(session ? '(session updated)' : '(snapshot not kept)')}`
         )
         console.log(`    ${gray('file')}  ${outputPath}\n`)
         return
