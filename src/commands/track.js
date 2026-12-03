@@ -10,14 +10,18 @@ import {
   registerRepo,
   getSessionStashDir,
   addExtra,
-  captureExtra
+  captureExtra,
+  repoSlugFor
 } from '../lib/sessions.js'
 import { initStorageDir } from '../lib/config.js'
 import { trackModuleFile } from '../lib/modules.js'
 import { printJSON, fail } from '../lib/report.js'
+import { wrnError } from '../lib/errors.js'
 
 // The repo whose node_modules holds `file` (a real file, not one reached
-// through a linked package, which belongs to its own repo)
+// through a linked package, which belongs to its own repo), and the file's
+// path as a stash sees it: under git's path for the repo, through no symlinks
+// (so a pnpm package is keyed by its .pnpm path, as the stash walks it)
 function nodeModulesRepo(file) {
   if (!file.split(path.sep).includes('node_modules') || !fs.existsSync(file)) return null
   const real = fs.realpathSync(file)
@@ -26,7 +30,12 @@ function nodeModulesRepo(file) {
     if (path.basename(dir) === 'node_modules') {
       const root = path.dirname(dir)
       const rel = path.relative(fs.realpathSync(dir), real)
-      if (!rel.startsWith('..') && fs.existsSync(path.join(root, '.git'))) return root
+      // git's own path for the repo, so the baseline lands under the slug a
+      // stash uses even when `file` was reached through a symlink
+      if (!rel.startsWith('..') && fs.existsSync(path.join(root, '.git'))) {
+        const gitRoot = getRepoRoot(root)
+        return { root: gitRoot, file: path.join(gitRoot, 'node_modules', rel) }
+      }
     }
     dir = path.dirname(dir)
   }
@@ -44,16 +53,25 @@ export const trackCmd = command(
     initStorageDir(cmd)
     try {
       const target = path.resolve(cmd.args.path || process.cwd())
-      const moduleRoot = nodeModulesRepo(target)
-      if (moduleRoot) {
+      const found = nodeModulesRepo(target)
+      if (found) {
+        const moduleRoot = found.root
         // Before editing a node_modules file: save the original, so a stash
         // stores just the diff and a restore applies it to the installed version
-        const res = trackModuleFile(moduleRoot, target)
+        const res = trackModuleFile(moduleRoot, found.file)
         if (cmd.flags.json) return printJSON({ repo: moduleRoot, ...res })
         console.log(
           `\n  ${green('+')} ${res.already ? bold('Original already saved for') : bold('Saved original of')} ${dim('node_modules/' + res.file)}\n`
         )
         return
+      }
+
+      if (target.split(path.sep).includes('node_modules')) {
+        throw wrnError(
+          'UNSUPPORTED_PATH',
+          `${target} is in a node_modules that wrn doesn't snapshot: only the node_modules at ` +
+            "the root of a git repo is (not a workspace package's own node_modules)"
+        )
       }
 
       const session = activeSession()
@@ -72,7 +90,7 @@ export const trackCmd = command(
       }
 
       if (repoRoot) {
-        const slug = makeRepoSlug(repoRoot)
+        const slug = repoSlugFor(session, repoRoot, makeRepoSlug)
         const stashDir = getSessionStashDir(session, slug)
         recapture(slug, repoRoot, stashDir, session, { clean: false })
         registerRepo(session, slug, repoRoot)

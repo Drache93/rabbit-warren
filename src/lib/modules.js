@@ -3,7 +3,8 @@ import path from 'node:path'
 import os from 'node:os'
 import { spawnSync } from 'node:child_process'
 import { makeRepoSlug as slugFor } from './storage.js'
-import { atomicCopy } from './fsutil.js'
+import { atomicCopy, safeJoin, validPackageName } from './fsutil.js'
+import { wrnError } from './errors.js'
 
 const SKIP_DIRS = new Set(['.git', '.cache', 'node_modules'])
 // Inside packages, bin/ and nested node_modules hold real files too, and a stash
@@ -52,7 +53,13 @@ export function captureLinks(nodeModulesPath) {
       if (entry.isSymbolicLink()) {
         const rawTarget = fs.readlinkSync(fullPath)
         const target = path.resolve(path.dirname(fullPath), rawTarget)
-        links.push({ package: pkgName, target })
+        // Relative links (workspaces, pnpm) stay relative, so a restore into
+        // another checkout points into that checkout
+        links.push({
+          package: pkgName,
+          target,
+          ...(!path.isAbsolute(rawTarget) && { raw: rawTarget })
+        })
       } else if (entry.isDirectory() && entry.name.startsWith('@') && !prefix) {
         scan(fullPath, entry.name)
       }
@@ -63,8 +70,20 @@ export function captureLinks(nodeModulesPath) {
   return links
 }
 
-export function restoreLinks(links, nodeModulesPath) {
-  for (const { package: pkg, target } of links) {
+// `from`/`to`: the checkout the snapshot came from and the one being restored
+// into; absolute targets inside the old checkout are moved over
+export function restoreLinks(links, nodeModulesPath, { from = null, to = null } = {}) {
+  for (const link of links) {
+    if (!validPackageName(link.package)) {
+      throw wrnError('UNSAFE_PATH', `Refusing invalid package name ${JSON.stringify(link.package)}`)
+    }
+  }
+  for (const { package: pkg, target: abs, raw } of links) {
+    let target = raw && !path.isAbsolute(raw) ? raw : abs
+    if (!raw && from && to && from !== to) {
+      const rel = path.relative(from, abs)
+      if (!rel.startsWith('..') && !path.isAbsolute(rel)) target = path.join(to, rel)
+    }
     const linkPath = path.join(nodeModulesPath, pkg)
     try {
       fs.rmSync(linkPath, { recursive: true, force: true })
@@ -112,43 +131,78 @@ export function restoreModifiedFiles(srcDir, nodeModulesPath) {
   const files = walkFiles(srcDir, srcDir, SKIP_PKG_DIRS)
   for (const relPath of files) {
     const src = path.join(srcDir, relPath)
-    atomicCopy(src, path.join(nodeModulesPath, relPath))
+    atomicCopy(src, safeJoin(nodeModulesPath, relPath))
   }
 }
 
-// Edited since install? Two signals, since editors save in two ways:
-// - in place: the inode's ctime moves past its birth (2s grace for the install)
-// - write-then-rename: a new inode, so ctime ~ birth; but its mtime is after
-//   the package was installed, while installed files keep the old mtime from
-//   the tarball/store. The install time is the package.json's ctime.
+// Edited since install? Installed files keep an old mtime (from the tarball,
+// or from when the package manager's store wrote them), while any save, in
+// place or write-then-rename, sets mtime to now. The package's install time
+// is the oldest ctime among the files at its top level: installing (copying,
+// extracting, hardlinking) sets ctime, and an editor's rename-save only moves
+// the ctime of the file it replaced. Not ctime vs birthtime: hardlinking from
+// pnpm's store moves ctime, and some filesystems have no birthtime.
 function isModified(file, installTime) {
   try {
     const stat = fs.statSync(file)
-    if (stat.ctimeMs > stat.birthtimeMs + 2000) return true
     const installed = installTime(file)
-    return installed !== null && stat.mtimeMs > installed + 1000
+    if (installed === null) {
+      // Not inside a package: fall back to "changed since created"
+      return stat.birthtimeMs > 0 && stat.nlink === 1 && stat.ctimeMs > stat.birthtimeMs + 2000
+    }
+    return stat.mtimeMs > installed + 1000
   } catch {
     return false
   }
 }
 
-// ctime of the package.json of the package a file belongs to (cached per dir)
+// Install time of the package a file belongs to (cached per package dir)
 function installTimes() {
   const cache = new Map()
-  const lookup = (dir) => {
-    if (cache.has(dir)) return cache.get(dir)
-    let t = null
-    if (path.basename(dir) !== 'node_modules' && dir !== path.dirname(dir)) {
-      try {
-        t = fs.statSync(path.join(dir, 'package.json')).ctimeMs
-      } catch {
-        t = lookup(path.dirname(dir))
-      }
+  const pkgDir = (dir) => {
+    while (path.basename(dir) !== 'node_modules' && dir !== path.dirname(dir)) {
+      if (fs.existsSync(path.join(dir, 'package.json'))) return dir
+      dir = path.dirname(dir)
     }
-    cache.set(dir, t)
-    return t
+    return null
   }
-  return (file) => (path.basename(file) === 'package.json' ? null : lookup(path.dirname(file)))
+  return (file) => {
+    const dir = pkgDir(path.dirname(file))
+    if (!dir) return null
+    if (!cache.has(dir)) {
+      let min = Infinity
+      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (!e.isFile()) continue
+        try {
+          min = Math.min(min, fs.statSync(path.join(dir, e.name)).ctimeMs)
+        } catch {}
+      }
+      cache.set(dir, min === Infinity ? null : min)
+    }
+    return cache.get(dir)
+  }
+}
+
+// node_modules files a restore would overwrite that were edited since (after
+// the stash): restoring would silently discard that newer work
+export function restoreCollisions(snapshotModifiedDir, links, nodeModulesPath) {
+  const edited = captureModified(nodeModulesPath).map((m) => m.file)
+  if (!edited.length) return []
+  const out = []
+  const saved = fs.existsSync(snapshotModifiedDir)
+    ? walkFiles(snapshotModifiedDir, snapshotModifiedDir, SKIP_PKG_DIRS)
+    : []
+  const editedSet = new Set(edited)
+  for (const rel of saved) {
+    if (!editedSet.has(rel)) continue
+    const a = fs.readFileSync(path.join(snapshotModifiedDir, rel))
+    if (!a.equals(fs.readFileSync(path.join(nodeModulesPath, rel)))) out.push(rel)
+  }
+  for (const { package: pkg } of links) {
+    const prefix = pkg + path.sep
+    for (const rel of edited) if (rel.startsWith(prefix)) out.push(rel)
+  }
+  return [...new Set(out)]
 }
 
 // ---------------------------------------------------------------------------
@@ -203,6 +257,13 @@ export function trackModuleFile(repoRoot, file) {
   return { file: rel, version, already: false }
 }
 
+function forgetBaseline(repoRoot, rel) {
+  const index = readBaselineIndex(repoRoot)
+  delete index[rel]
+  fs.writeFileSync(path.join(baselineDir(repoRoot), 'index.json'), JSON.stringify(index, null, 2))
+  fs.rmSync(path.join(baselineDir(repoRoot), 'files', rel), { force: true })
+}
+
 function readBaselineIndex(repoRoot) {
   try {
     return JSON.parse(fs.readFileSync(path.join(baselineDir(repoRoot), 'index.json'), 'utf8'))
@@ -221,7 +282,13 @@ export function baselinedChanges(repoRoot) {
     const base = path.join(baselineDir(repoRoot), 'files', rel)
     if (!fs.existsSync(file) || !fs.existsSync(base)) continue
     if (fs.readFileSync(file).equals(fs.readFileSync(base))) continue
-    out.push({ file: rel, base, diffable: rec.version === packageVersion(file) })
+    if (rec.version !== packageVersion(file)) {
+      // Saved for another version of the package: an upgrade, not an edit.
+      // A real edit is still caught by the timestamp check.
+      forgetBaseline(repoRoot, rel)
+      continue
+    }
+    out.push({ file: rel, base, diffable: true })
   }
   return out
 }
@@ -255,10 +322,16 @@ export function moduleDiff(base, current, rel) {
       { cwd: tmp, maxBuffer: 256 * 1024 * 1024 }
     )
     if (res.status !== 1) throw new Error(`could not diff ${rel}: ${res.stderr}`)
-    return Buffer.from(
-      res.stdout.toString('latin1').split('a/old/').join('a/').split('b/new/').join('b/'),
-      'latin1'
-    )
+    // Only the header names the temp dirs; the content must stay untouched
+    const lines = res.stdout.toString('latin1').split('\n')
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i]
+      if (l.startsWith('@@') || l.startsWith('GIT binary patch')) break
+      if (/^(diff --git |--- |\+\+\+ )/.test(l)) {
+        lines[i] = l.replace(/(^|\s)a\/old\//g, '$1a/').replace(/(^|\s)b\/new\//g, '$1b/')
+      }
+    }
+    return Buffer.from(lines.join('\n'), 'latin1')
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }
@@ -267,7 +340,7 @@ export function moduleDiff(base, current, rel) {
 // Applies a stored diff to the installed file. Returns false (file untouched)
 // when it doesn't fit the installed version.
 export function applyModuleDiff(patch, nodeModulesPath, rel) {
-  const file = path.join(nodeModulesPath, rel)
+  const file = safeJoin(nodeModulesPath, rel)
   if (!fs.existsSync(file)) return false
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wrn-apply-'))
   try {

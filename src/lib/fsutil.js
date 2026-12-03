@@ -1,5 +1,42 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { wrnError } from './errors.js'
+
+const inside = (child, parent) => {
+  const rel = path.relative(parent, child)
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))
+}
+
+// base/rel for a path read from a snapshot (which may come from an imported
+// archive): rel must be relative without `..`, and must not lead out of base
+// through a symlink that already exists (e.g. one the restore just created).
+export function safeJoin(base, rel) {
+  if (
+    typeof rel !== 'string' ||
+    !rel ||
+    path.isAbsolute(rel) ||
+    rel.split(/[\\/]/).some((s) => s === '..') ||
+    rel.includes('\0')
+  ) {
+    throw wrnError('UNSAFE_PATH', `Refusing unsafe path in snapshot: ${JSON.stringify(rel)}`)
+  }
+  const dest = path.join(base, rel)
+  if (!fs.existsSync(base)) return dest
+  let dir = path.dirname(dest)
+  while (!fs.existsSync(dir) && dir !== path.dirname(dir)) dir = path.dirname(dir)
+  if (!inside(fs.realpathSync(dir), fs.realpathSync(base))) {
+    throw wrnError('UNSAFE_PATH', `Refusing to write ${rel}: it leads outside ${base}`)
+  }
+  return dest
+}
+
+// A node_modules package name: `name` or `@scope/name`
+export function validPackageName(pkg) {
+  if (typeof pkg !== 'string') return false
+  const parts = pkg.split('/')
+  if (parts.length > 2 || (parts.length === 2 && !parts[0].startsWith('@'))) return false
+  return parts.every((s) => s && s !== '.' && s !== '..' && !s.includes('\\') && !s.includes('\0'))
+}
 
 // Replaces dest with a copy of src without writing into dest's inode. pnpm
 // (and npm with hardlinked caches) share one inode between many projects and

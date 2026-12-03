@@ -11,13 +11,16 @@ import {
   readSession,
   removeRepo,
   removeExtra,
-  getSessionStashDir
+  getSessionStashDir,
+  repoSlugFor
 } from '../lib/sessions.js'
+import { isParked } from '../lib/snapshot.js'
 
 export const untrackCmd = command(
   'untrack',
   summary('Remove a repo, file, or folder from the current session'),
   arg('<path>', 'Path to untrack'),
+  flag('--force', 'Also discard parked changes saved for the repo'),
   flag('--json', 'Output result as JSON'),
   (cmd) => {
     const json = !!cmd.flags.json
@@ -37,9 +40,16 @@ export const untrackCmd = command(
       }
 
       if (repoRoot) {
-        const slug = makeRepoSlug(repoRoot)
+        const slug = repoSlugFor(session, repoRoot, makeRepoSlug)
         if (!sessionData?.repos[slug]) {
           throw wrnError('NOT_TRACKED', `Repo ${slug} is not tracked in session ${session}.`)
+        }
+        if (isParked(getSessionStashDir(session, slug)) && !cmd.flags.force) {
+          throw wrnError(
+            'PARKED',
+            `Session "${session}" holds parked changes for ${repoRoot} that exist nowhere else. ` +
+              'Restore them first (wrn pop), or pass --force to discard them.'
+          )
         }
         deleteStash(getSessionStashDir(session, slug))
         removeRepo(session, slug)

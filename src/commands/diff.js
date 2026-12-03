@@ -49,10 +49,28 @@ export const diffCmd = command(
         const modules = targetPath
           ? stashed.modules.filter((m) => m.includes(targetPath))
           : stashed.modules
+        // Tracked node_modules edits stored as diffs: the stored diff itself
+        const diffsIndex = path.join(stashDir, 'node_modules', 'diffs.json')
+        const moduleDiffs = (
+          fs.existsSync(diffsIndex) ? JSON.parse(fs.readFileSync(diffsIndex, 'utf8')) : []
+        )
+          .filter((d) => !targetPath || d.file.includes(targetPath))
+          .map((d) => ({
+            file: d.file,
+            patch: fs.readFileSync(path.join(stashDir, 'node_modules', 'diffs', d.patch), 'utf8')
+          }))
         if (json) {
-          repos.push({ repo: repoSlug, path: repoPath, patch: section, untracked, modules })
+          repos.push({
+            repo: repoSlug,
+            path: repoPath,
+            patch: section,
+            untracked,
+            modules,
+            moduleDiffs
+          })
           continue
         }
+        for (const d of moduleDiffs) process.stdout.write(d.patch)
         for (const relPath of untracked) {
           const currentFile = path.join(repoPath, relPath)
           const stashedFile = path.join(untrackedDir, relPath)
