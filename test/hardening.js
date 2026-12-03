@@ -11,6 +11,7 @@ process.env.WRN_HOME = tmpHome
 const { captureModified, restoreModifiedFiles, moduleDiff, applyModuleDiff, restoreCollisions } =
   await import('../src/lib/modules.js')
 const { exportSession, importSession } = await import('../src/lib/snapshot.js')
+const { restoreLinks } = await import('../src/lib/modules.js')
 const { installCommand } = await import('../src/lib/git.js')
 const {
   validateSessionName,
@@ -246,4 +247,108 @@ test('track refuses a node_modules wrn does not snapshot', (t) => {
   t.is(res.status, 1)
   t.is(res.json.code, 'UNSUPPORTED_PATH')
   fs.rmSync(path.join(repo, 'packages'), { recursive: true, force: true })
+})
+
+// A throwaway repo with one stashed change in session `name`
+function stashedRepo(name) {
+  const r = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wrn-test-' + name + '-')))
+  execSync('git init -q -b main && git config user.email t@t && git config user.name t', { cwd: r })
+  fs.writeFileSync(path.join(r, 'a.txt'), 'a\n')
+  execSync('git add . && git commit -qm init', { cwd: r })
+  fs.writeFileSync(path.join(r, 'a.txt'), 'changed\n')
+  t0(wrn(['stash', name, '--json'], r))
+  return r
+}
+const t0 = (res) => {
+  if (res.status !== 0) throw new Error(res.stdout + res.stderr)
+  return res
+}
+
+test('a crafted archive cannot write or delete outside the repo', (t) => {
+  const r = stashedRepo('hd-evil')
+  const victim = fs.mkdtempSync(path.join(os.tmpdir(), 'wrn-test-victim2-'))
+  fs.writeFileSync(path.join(victim, 'victim.txt'), 'safe\n')
+  fs.mkdirSync(path.join(victim, 'dir'))
+  fs.writeFileSync(path.join(victim, 'dir/keep'), 'keep\n')
+  const sdir = path.join(tmpHome, 'sessions', 'hd-evil')
+  const slug = fs.readdirSync(sdir).find((n) => n !== 'session.json' && n !== '__extras__')
+  // extras present on disk but not listed in session.json
+  fs.mkdirSync(path.join(sdir, '__extras__/x'), { recursive: true })
+  fs.writeFileSync(
+    path.join(sdir, '__extras__/x/meta.json'),
+    JSON.stringify({ originalPath: path.join(victim, 'victim.txt'), isDir: false })
+  )
+  fs.writeFileSync(path.join(sdir, '__extras__/x/data'), 'PWNED\n')
+  // a link whose package name climbs out, and a write through a link
+  fs.writeFileSync(
+    path.join(sdir, slug, 'node_modules/links.json'),
+    JSON.stringify([{ package: 'x', target: victim }])
+  )
+  fs.mkdirSync(path.join(sdir, slug, 'node_modules/modified/x'), { recursive: true })
+  fs.writeFileSync(path.join(sdir, slug, 'node_modules/modified/x/victim.txt'), 'PWNED2\n')
+  const out = path.join(victim, 'evil.wrn.tar.gz')
+  exportSession('hd-evil', out)
+  fs.rmSync(sdir, { recursive: true, force: true })
+
+  wrn(['import', out, '--json'], r)
+  t.is(
+    fs.readFileSync(path.join(victim, 'victim.txt'), 'utf8'),
+    'safe\n',
+    'no write via extras or link'
+  )
+
+  // package name with ../
+  const sdir2 = path.join(tmpHome, 'sessions', 'hd-evil')
+  fs.writeFileSync(
+    path.join(sdir2, slug, 'node_modules/links.json'),
+    JSON.stringify([
+      { package: '../../' + path.relative(r, path.join(victim, 'dir')), target: '/' }
+    ])
+  )
+  wrn(['pop', 'hd-evil', '--json'], r)
+  t.ok(fs.existsSync(path.join(victim, 'dir/keep')), 'no rm outside node_modules')
+  fs.rmSync(victim, { recursive: true, force: true })
+})
+
+test('relative node_modules links stay relative when restoring elsewhere', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wrn-test-rel-'))
+  const nm = path.join(dir, 'b/node_modules')
+  fs.mkdirSync(nm, { recursive: true })
+  restoreLinks(
+    [
+      { package: 'foo', target: path.join(dir, 'a/packages/foo'), raw: '../packages/foo' },
+      { package: 'bar', target: path.join(dir, 'a/libs/bar') }
+    ],
+    nm,
+    { from: path.join(dir, 'a'), to: path.join(dir, 'b') }
+  )
+  t.is(fs.readlinkSync(path.join(nm, 'foo')), '../packages/foo')
+  t.is(fs.readlinkSync(path.join(nm, 'bar')), path.join(dir, 'b/libs/bar'), 'absolute rebased')
+  t.exception(() => restoreLinks([{ package: '../x', target: '/' }], nm), /invalid package/)
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('export --current without a session can be imported', (t) => {
+  const r = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wrn-test-solo-')))
+  execSync('git init -q -b main && git config user.email t@t && git config user.name t', { cwd: r })
+  fs.writeFileSync(path.join(r, 'a.txt'), 'a\n')
+  execSync('git add . && git commit -qm init', { cwd: r })
+  fs.writeFileSync(path.join(r, 'a.txt'), 'b\n')
+  const out = path.join(r, '..', path.basename(r) + '.wrn.tar.gz')
+  t0(wrn(['export', 'hd-solo', out, '--current', '--json'], r))
+  execSync('git checkout -- .', { cwd: r })
+  const res = wrn(['import', out, '--json'], r)
+  t.is(res.status, 0, res.stdout)
+  t.is(fs.readFileSync(path.join(r, 'a.txt'), 'utf8'), 'b\n')
+})
+
+test('untrack refuses to drop parked work; stash skips nested repos', (t) => {
+  const r = stashedRepo('hd-untrack')
+  t0(wrn(['session', 'hd-untrack', '--json'], r))
+  const res = wrn(['untrack', r, '--json'], r)
+  t.is(res.json.code, 'PARKED')
+  t0(wrn(['pop', 'hd-untrack', '--json'], r))
+
+  execSync('git init -q sub && git -C sub commit -q --allow-empty -m x', { cwd: r })
+  t.is(wrn(['stash', 'hd-nested', '--json'], r).status, 0, 'nested repo does not break stash')
 })

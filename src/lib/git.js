@@ -45,7 +45,9 @@ export function captureUntracked(repoRoot) {
     encoding: 'utf8',
     maxBuffer: 1024 * 1024 * 1024
   })
-  return out.split('\0').filter(Boolean)
+  // `dir/` is a nested git repo: git clean leaves those alone, and copying
+  // them isn't possible as files
+  return out.split('\0').filter((f) => f && !f.endsWith('/'))
 }
 
 export function cleanWorkingDirectory(repoRoot, links, modified) {

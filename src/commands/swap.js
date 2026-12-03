@@ -16,6 +16,7 @@ export const swapCmd = command(
   'swap',
   summary('Save current session and switch to another'),
   arg('<name>', 'Session to swap to'),
+  flag('--force', 'Replace parked changes already saved for a repo in the current session'),
   flag('--json', 'Output results as JSON'),
   (cmd) => {
     initStorageDir(cmd)
@@ -39,7 +40,10 @@ export const swapCmd = command(
         for (const { repoSlug, repoPath } of Object.values(currentSession.repos)) {
           const stashDir = getSessionStashDir(current, repoSlug)
           try {
-            recapture(repoSlug, repoPath, stashDir, current, { clean: true })
+            recapture(repoSlug, repoPath, stashDir, current, {
+              clean: true,
+              force: !!cmd.flags.force
+            })
             saved.push({ repoSlug, repoPath, ok: true })
             log(`    ${gray('saved')}    ${cyan(repoSlug)}`)
           } catch (err) {

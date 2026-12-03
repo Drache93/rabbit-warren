@@ -3,7 +3,8 @@ import path from 'node:path'
 import os from 'node:os'
 import { spawnSync } from 'node:child_process'
 import { makeRepoSlug as slugFor } from './storage.js'
-import { atomicCopy } from './fsutil.js'
+import { atomicCopy, safeJoin, validPackageName } from './fsutil.js'
+import { wrnError } from './errors.js'
 
 const SKIP_DIRS = new Set(['.git', '.cache', 'node_modules'])
 // Inside packages, bin/ and nested node_modules hold real files too, and a stash
@@ -52,7 +53,13 @@ export function captureLinks(nodeModulesPath) {
       if (entry.isSymbolicLink()) {
         const rawTarget = fs.readlinkSync(fullPath)
         const target = path.resolve(path.dirname(fullPath), rawTarget)
-        links.push({ package: pkgName, target })
+        // Relative links (workspaces, pnpm) stay relative, so a restore into
+        // another checkout points into that checkout
+        links.push({
+          package: pkgName,
+          target,
+          ...(!path.isAbsolute(rawTarget) && { raw: rawTarget })
+        })
       } else if (entry.isDirectory() && entry.name.startsWith('@') && !prefix) {
         scan(fullPath, entry.name)
       }
@@ -63,8 +70,20 @@ export function captureLinks(nodeModulesPath) {
   return links
 }
 
-export function restoreLinks(links, nodeModulesPath) {
-  for (const { package: pkg, target } of links) {
+// `from`/`to`: the checkout the snapshot came from and the one being restored
+// into; absolute targets inside the old checkout are moved over
+export function restoreLinks(links, nodeModulesPath, { from = null, to = null } = {}) {
+  for (const link of links) {
+    if (!validPackageName(link.package)) {
+      throw wrnError('UNSAFE_PATH', `Refusing invalid package name ${JSON.stringify(link.package)}`)
+    }
+  }
+  for (const { package: pkg, target: abs, raw } of links) {
+    let target = raw && !path.isAbsolute(raw) ? raw : abs
+    if (!raw && from && to && from !== to) {
+      const rel = path.relative(from, abs)
+      if (!rel.startsWith('..') && !path.isAbsolute(rel)) target = path.join(to, rel)
+    }
     const linkPath = path.join(nodeModulesPath, pkg)
     try {
       fs.rmSync(linkPath, { recursive: true, force: true })
@@ -112,7 +131,7 @@ export function restoreModifiedFiles(srcDir, nodeModulesPath) {
   const files = walkFiles(srcDir, srcDir, SKIP_PKG_DIRS)
   for (const relPath of files) {
     const src = path.join(srcDir, relPath)
-    atomicCopy(src, path.join(nodeModulesPath, relPath))
+    atomicCopy(src, safeJoin(nodeModulesPath, relPath))
   }
 }
 
@@ -238,6 +257,13 @@ export function trackModuleFile(repoRoot, file) {
   return { file: rel, version, already: false }
 }
 
+function forgetBaseline(repoRoot, rel) {
+  const index = readBaselineIndex(repoRoot)
+  delete index[rel]
+  fs.writeFileSync(path.join(baselineDir(repoRoot), 'index.json'), JSON.stringify(index, null, 2))
+  fs.rmSync(path.join(baselineDir(repoRoot), 'files', rel), { force: true })
+}
+
 function readBaselineIndex(repoRoot) {
   try {
     return JSON.parse(fs.readFileSync(path.join(baselineDir(repoRoot), 'index.json'), 'utf8'))
@@ -256,7 +282,13 @@ export function baselinedChanges(repoRoot) {
     const base = path.join(baselineDir(repoRoot), 'files', rel)
     if (!fs.existsSync(file) || !fs.existsSync(base)) continue
     if (fs.readFileSync(file).equals(fs.readFileSync(base))) continue
-    out.push({ file: rel, base, diffable: rec.version === packageVersion(file) })
+    if (rec.version !== packageVersion(file)) {
+      // Saved for another version of the package: an upgrade, not an edit.
+      // A real edit is still caught by the timestamp check.
+      forgetBaseline(repoRoot, rel)
+      continue
+    }
+    out.push({ file: rel, base, diffable: true })
   }
   return out
 }
@@ -308,7 +340,7 @@ export function moduleDiff(base, current, rel) {
 // Applies a stored diff to the installed file. Returns false (file untouched)
 // when it doesn't fit the installed version.
 export function applyModuleDiff(patch, nodeModulesPath, rel) {
-  const file = path.join(nodeModulesPath, rel)
+  const file = safeJoin(nodeModulesPath, rel)
   if (!fs.existsSync(file)) return false
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wrn-apply-'))
   try {

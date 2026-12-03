@@ -102,7 +102,8 @@ wrn export auth-refactor           # → auth-refactor.wrn.tar.gz
 # snapshot current state, export, and discard the snapshot
 wrn export --current
 
-# import and apply on another machine (extra files are left out unless --with-extras)
+# import and apply on another machine (files outside the repo, i.e. extras and
+# --deep linked deps, are left out unless --with-extras)
 wrn import auth-refactor.wrn.tar.gz
 ```
 
@@ -129,7 +130,7 @@ Snapshots record the repo's root commit, so when the original path is gone `pop`
 
 ### Scripting
 
-Every command accepts `--json`. `wrn capabilities --json` prints the version and supported features, without touching any session; use it to detect wrn. `show --json <field>` filters the output, and `show --json name --json repos` (or `--json name,repos`) picks several fields (an unknown field is an `UNKNOWN_FIELD` error). Errors, including usage errors, are printed as `{ "error": "...", "code": "..." }` with exit code 1. Codes: `PARKED`, `DIRTY`, `CLEAN_FAILED` (the stash was saved but cleaning the working directory failed), `NOT_A_REPO`, `SESSION_NOT_FOUND`, `INVALID_SESSION_NAME`, `NO_SESSION`, `NOT_TRACKED`, `NO_CHANGES`, `SNAPSHOT_NOT_FOUND`, `CHECKOUT_GONE`, `NOT_A_CHECKOUT`, `PATH_NOT_FOUND`, `BRANCH_IN_USE`, `REPO_NOT_FOUND`, `RESTORE_FAILED`, `NODE_MODULES_EDITED` (the restore would overwrite `node_modules` edits made since the stash; nothing was changed), `INVALID_REPO`, `UNSUPPORTED_PATH`, `UNKNOWN_FIELD`, `USAGE`. `pop`/`apply` exit 1 when any repo failed to restore (each failed result carries its own `code`); conflicts are not a failure, so check `conflicted`.
+Every command accepts `--json`. `wrn capabilities --json` prints the version and supported features, without touching any session; use it to detect wrn. `show --json <field>` filters the output, and `show --json name --json repos` (or `--json name,repos`) picks several fields (an unknown field is an `UNKNOWN_FIELD` error). Errors, including usage errors, are printed as `{ "error": "...", "code": "..." }` with exit code 1. Codes: `PARKED`, `DIRTY`, `CLEAN_FAILED` (the stash was saved but cleaning the working directory failed), `NOT_A_REPO`, `SESSION_NOT_FOUND`, `INVALID_SESSION_NAME`, `NO_SESSION`, `NOT_TRACKED`, `NO_CHANGES`, `SNAPSHOT_NOT_FOUND`, `CHECKOUT_GONE`, `NOT_A_CHECKOUT`, `PATH_NOT_FOUND`, `BRANCH_IN_USE`, `REPO_NOT_FOUND`, `RESTORE_FAILED`, `NODE_MODULES_EDITED` (the restore would overwrite `node_modules` edits made since the stash; nothing was changed), `UNTRACKED_EXISTS` (the restore would overwrite a file that's already there), `UNSAFE_PATH` (a snapshot path leads outside the repo), `INVALID_REPO`, `UNSUPPORTED_PATH`, `UNKNOWN_FIELD`, `USAGE`. `pop`/`apply` exit 1 when any repo failed to restore (each failed result carries its own `code`); conflicts are not a failure, so check `conflicted`.
 
 ## What gets stashed
 

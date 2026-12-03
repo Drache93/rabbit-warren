@@ -8,7 +8,8 @@ import {
   readSession,
   getSessionStashDir,
   deleteSession,
-  captureExtras
+  captureExtras,
+  registerRepo
 } from '../lib/sessions.js'
 import { makeRepoSlug, deleteStash } from '../lib/storage.js'
 import fs from 'node:fs'
@@ -36,6 +37,8 @@ export const exportCmd = command(
           const stashDir = getSessionStashDir(name, slug)
           deleteStash(stashDir)
           capture(slug, repoRoot, stashDir, name, { clean: false })
+          // So the archive is a complete session that import can read
+          registerRepo(name, slug, repoRoot)
         } else {
           for (const { repoSlug, repoPath } of Object.values(session.repos)) {
             const stashDir = getSessionStashDir(name, repoSlug)
