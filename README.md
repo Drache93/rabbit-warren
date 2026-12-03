@@ -35,7 +35,7 @@ wrn swap <name>        # save current session, switch to another
 wrn list               # list all sessions
 wrn show [name]        # inspect a session's contents
 wrn status             # show current session and tracked repos
-wrn session            # print current session name
+wrn session [name]     # print the current session, or switch to <name> (--clear to unset)
 wrn diff [path]        # compare stashed files with current state
 
 # Manage
@@ -43,6 +43,7 @@ wrn drop [name]        # delete session without restoring
 wrn drop [name] --repo <path>  # drop one repo's snapshot, keep the rest
 wrn clean              # reset working directory, no save
 wrn track [path]       # add a repo, file, or folder to current session
+                       # (a node_modules file: save its original before you edit it)
 wrn untrack <path>     # remove from current session
 wrn checkout <session> <path>  # apply a specific file from a session
 
@@ -128,25 +129,51 @@ Snapshots record the repo's root commit, so when the original path is gone `pop`
 
 ### Scripting
 
-`stash`, `pop`, `apply`, `import`, `list`, `status`, `session`, `show` and `drop` accept `--json`. Errors, including usage errors, are printed as `{ "error": "...", "code": "..." }` with exit code 1. Codes: `PARKED`, `DIRTY`, `NOT_A_REPO`, `SESSION_NOT_FOUND`, `SNAPSHOT_NOT_FOUND`, `CHECKOUT_GONE`, `NOT_A_CHECKOUT`, `PATH_NOT_FOUND`, `BRANCH_IN_USE`, `REPO_NOT_FOUND`, `USAGE`. `pop`/`apply` exit 1 when any repo failed to restore (each failed result carries its own `code`); conflicts are not a failure, so check `conflicted`.
+Every command accepts `--json`. `wrn capabilities --json` prints the version and supported features, without touching any session; use it to detect wrn. `show --json <field>` filters the output, and `show --json name --json repos` (or `--json name,repos`) picks several fields (an unknown field is an `UNKNOWN_FIELD` error). Errors, including usage errors, are printed as `{ "error": "...", "code": "..." }` with exit code 1. Codes: `PARKED`, `DIRTY`, `CLEAN_FAILED` (the stash was saved but cleaning the working directory failed), `NOT_A_REPO`, `SESSION_NOT_FOUND`, `INVALID_SESSION_NAME`, `NO_SESSION`, `NOT_TRACKED`, `NO_CHANGES`, `SNAPSHOT_NOT_FOUND`, `CHECKOUT_GONE`, `NOT_A_CHECKOUT`, `PATH_NOT_FOUND`, `BRANCH_IN_USE`, `REPO_NOT_FOUND`, `RESTORE_FAILED`, `UNKNOWN_FIELD`, `USAGE`. `pop`/`apply` exit 1 when any repo failed to restore (each failed result carries its own `code`); conflicts are not a failure, so check `conflicted`.
 
 ## What gets stashed
 
-| Thing                            | How                                      |
-| -------------------------------- | ---------------------------------------- |
-| Tracked file changes             | `git diff HEAD` patch                    |
-| Untracked files                  | copied and removed from working dir      |
-| Symlinked packages               | symlink targets saved as JSON            |
-| Hand-edited `node_modules` files | individual files copied (no full copies) |
+| Thing                            | How                                                                       |
+| -------------------------------- | ------------------------------------------------------------------------- |
+| Tracked file changes             | `git diff HEAD` patch                                                     |
+| Untracked files                  | copied and removed from working dir                                       |
+| Symlinked packages               | symlink targets saved as JSON                                             |
+| Hand-edited `node_modules` files | a diff, if `wrn track` saved the original first; otherwise the whole file |
 
 Sessions live at `~/.rabbit-warren/sessions/<name>/` — outside the repo, safe from git. One subdirectory per tracked repo plus a `session.json` index.
 
 ---
 
+### Editing `node_modules`
+
+Run `wrn track node_modules/<pkg>/<file>` before editing a file in `node_modules`. It saves the original, together with the package version. A stash then stores only your diff, and a restore applies it to whatever version is installed by then, so an upgrade in between isn't undone. If the diff no longer fits, the file is left as installed, listed under `conflicts`, and the snapshot is kept. Files you didn't track, or whose package version changed since tracking, are stored whole as before. Nothing is ever downloaded.
+
+If a restore fails part-way, the checkout is rolled back to the clean state it was in, and the snapshot is kept for a retry.
+
+## Config
+
+Optional, at `$WRN_CONFIG` or `~/.config/rabbit-warren/config.json` (`$XDG_CONFIG_HOME` respected):
+
+```json
+{
+  "storageDir": "~/.rabbit-warren",
+  "untracked": true,
+  "installCommand": "pnpm install"
+}
+```
+
+- `storageDir`: where sessions live. `-d <dir>` and `$WRN_HOME` take precedence.
+- `untracked`: `false` leaves untracked files alone: not stashed, and not removed when cleaning.
+- `installCommand`: how to reinstall `node_modules` after a stash that edited them. Default: from the lockfile.
+
 ## Notes
 
 - `stash` always leaves the working directory clean (`git status` shows nothing)
-- `npm install` runs automatically after stash when `node_modules` were modified
-- Modified `node_modules` detection uses file mtimes relative to your lockfile
+- The package manager's install runs automatically after stash when `node_modules` were modified (pnpm, yarn or bun from the lockfile, else `npm install`, with `--no-package-lock` when the repo has no `package-lock.json`)
+- An edited `node_modules` file is found by its timestamps: changed since it was created, or modified after its package was installed (editors that save by writing a new file and renaming it are covered)
+- Restores replace files rather than writing into them, so hardlinked files (pnpm's store) are never changed
+- Tracked extra files and folders are saved again on every `stash`, `swap` and `export --current`
+- `checkout` falls back to a 3-way merge when the file changed since the snapshot
+- Session names can't contain path separators, start with a dot, or be `current`
 - Gitignored files (including `node_modules` itself) stay put unless modified
 - `stash --deep` also captures modified files in transitively linked dependencies

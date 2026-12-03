@@ -1,5 +1,6 @@
 import path from 'node:path'
-import { command, arg, summary } from 'paparam'
+import fs from 'node:fs'
+import { command, arg, flag, summary } from 'paparam'
 import { recapture } from '../lib/snapshot.js'
 import { makeRepoSlug } from '../lib/storage.js'
 import { getRepoRoot } from '../lib/git.js'
@@ -12,14 +13,49 @@ import {
   captureExtra
 } from '../lib/sessions.js'
 import { initStorageDir } from '../lib/config.js'
+import { trackModuleFile } from '../lib/modules.js'
+import { printJSON, fail } from '../lib/report.js'
+
+// The repo whose node_modules holds `file` (a real file, not one reached
+// through a linked package, which belongs to its own repo)
+function nodeModulesRepo(file) {
+  if (!file.split(path.sep).includes('node_modules') || !fs.existsSync(file)) return null
+  const real = fs.realpathSync(file)
+  let dir = path.dirname(file)
+  while (dir !== path.dirname(dir)) {
+    if (path.basename(dir) === 'node_modules') {
+      const root = path.dirname(dir)
+      const rel = path.relative(fs.realpathSync(dir), real)
+      if (!rel.startsWith('..') && fs.existsSync(path.join(root, '.git'))) return root
+    }
+    dir = path.dirname(dir)
+  }
+  return null
+}
 
 export const trackCmd = command(
   'track',
-  summary('Add a repo, file, or folder to the current session'),
+  summary(
+    'Add a repo, file, or folder to the current session; for a node_modules file, save its original'
+  ),
   arg('[path]', 'Path to track (default: current directory)'),
+  flag('--json', 'Output result as JSON'),
   (cmd) => {
     initStorageDir(cmd)
     try {
+      const target = path.resolve(cmd.args.path || process.cwd())
+      const moduleRoot = nodeModulesRepo(target)
+      if (moduleRoot) {
+        // Before editing a node_modules file: save the original, so a stash
+        // stores just the diff and a restore applies it to the installed version
+        const res = trackModuleFile(moduleRoot, target)
+        if (cmd.flags.json) return printJSON({ repo: moduleRoot, ...res })
+        console.log(
+          `\n  ${green('+')} ${res.already ? bold('Original already saved for') : bold('Saved original of')} ${dim('node_modules/' + res.file)}\n`
+        )
+        return
+      }
+
       const session = activeSession()
       if (!session) {
         console.log(`\n  ${gray('No active session.')}\n`)
@@ -51,8 +87,7 @@ export const trackCmd = command(
         )
       }
     } catch (err) {
-      console.error(`\n  ${bold('\x1b[31mError:\x1b[0m')} ${err.message}\n`)
-      process.exit(1)
+      fail(cmd, err)
     }
   }
 )

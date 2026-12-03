@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
-import { execSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import {
   getRepoRoot,
   currentBranch,
@@ -26,7 +26,10 @@ import {
   copyModifiedFiles,
   restoreModifiedFiles,
   walkFiles,
-  SKIP_PKG_DIRS
+  SKIP_PKG_DIRS,
+  baselinedChanges,
+  moduleDiff,
+  applyModuleDiff
 } from './modules.js'
 import { makeRepoSlug, readMeta, deleteStash } from './storage.js'
 import {
@@ -35,10 +38,12 @@ import {
   readSession,
   writeSession,
   mostRecentSession,
-  restoreExtras
+  restoreExtras,
+  validateSessionName
 } from './sessions.js'
 import { captureVersions } from './lockfile.js'
 import { wrnError } from './errors.js'
+import { atomicCopy } from './fsutil.js'
 
 function findLockfile(repoRoot) {
   for (const name of ['package-lock.json', 'yarn.lock', 'pnpm-lock.yaml']) {
@@ -58,7 +63,7 @@ function copyEntry(src, dest) {
     fs.rmSync(dest, { force: true })
     fs.symlinkSync(fs.readlinkSync(src), dest)
   } else {
-    fs.copyFileSync(src, dest)
+    atomicCopy(src, dest)
   }
 }
 
@@ -129,7 +134,22 @@ export function capture(
   const patch = capturePatch(repoRoot)
   const untracked = captureUntracked(repoRoot)
   const links = captureLinks(nodeModulesPath)
-  const modified = captureModified(nodeModulesPath)
+  // Edited node_modules files: as a diff when `wrn track` saved the original
+  // for the installed version, otherwise whole
+  const whole = new Map(captureModified(nodeModulesPath).map((m) => [m.file, m]))
+  const diffs = []
+  for (const c of baselinedChanges(repoRoot)) {
+    if (c.diffable) {
+      whole.delete(c.file)
+      diffs.push({
+        file: c.file,
+        patch: moduleDiff(c.base, path.join(nodeModulesPath, c.file), c.file)
+      })
+    } else if (!whole.has(c.file)) {
+      whole.set(c.file, { package: null, file: c.file })
+    }
+  }
+  const modified = [...whole.values()]
   const versions = captureVersions(nodeModulesPath)
 
   const meta = {
@@ -145,12 +165,15 @@ export function capture(
     // parked: the changes now live only in this snapshot (the working dir was
     // cleaned). Overwriting a parked snapshot loses work, so recapture() refuses.
     // A snapshot of a clean repo holds nothing to lose.
-    parked: parked && (patch.length > 0 || untracked.length > 0 || modified.length > 0),
+    parked:
+      parked &&
+      (patch.length > 0 || untracked.length > 0 || modified.length > 0 || diffs.length > 0),
     stats: {
       files: countChangedFiles(patch),
       untracked: untracked.length,
       links: links.length,
       modified: modified.length,
+      diffed: diffs.length,
       modules: versions.length
     }
   }
@@ -173,6 +196,15 @@ export function capture(
 
   if (modified.length > 0) {
     copyModifiedFiles(modified, nodeModulesPath, path.join(dir, 'node_modules', 'modified'))
+  }
+  if (diffs.length > 0) {
+    const diffDir = path.join(dir, 'node_modules', 'diffs')
+    fs.mkdirSync(diffDir, { recursive: true })
+    const index = diffs.map((d, i) => {
+      fs.writeFileSync(path.join(diffDir, `${i}.patch`), d.patch)
+      return { file: d.file, patch: `${i}.patch` }
+    })
+    fs.writeFileSync(path.join(dir, 'node_modules', 'diffs.json'), JSON.stringify(index, null, 2))
   }
 
   if (deep && links.length > 0) {
@@ -198,9 +230,11 @@ export function capture(
     }
   }
 
-  if (clean) cleanWorkingDirectory(repoRoot, links, modified)
+  // Diffed files count as edits too: cleaning must reinstall them
+  const edited = [...modified, ...diffs]
+  if (clean) cleanWorkingDirectory(repoRoot, links, edited)
 
-  return { name, meta, dir, slug, repoRoot, links, modified }
+  return { name, meta, dir, slug, repoRoot, links, modified: edited }
 }
 
 export function restore(
@@ -226,29 +260,42 @@ export function restore(
   const switched = !stay && meta.branch !== currentBranchName
   if (switched) checkoutBranch(meta.branch, repoRoot, meta.base)
 
-  const patch = fs.readFileSync(path.join(dir, 'git.patch'))
-  const { threeWay, conflicts } = applyPatch(patch, repoRoot)
+  let threeWay
+  let conflicts
+  try {
+    const patch = fs.readFileSync(path.join(dir, 'git.patch'))
+    ;({ threeWay, conflicts } = applyPatch(patch, repoRoot))
 
-  restoreUntrackedFiles(path.join(dir, 'untracked'), repoRoot)
+    restoreUntrackedFiles(path.join(dir, 'untracked'), repoRoot)
 
-  const links = JSON.parse(fs.readFileSync(path.join(dir, 'node_modules', 'links.json'), 'utf8'))
-  if (links.length > 0) restoreLinks(links, nodeModulesPath)
+    const links = JSON.parse(fs.readFileSync(path.join(dir, 'node_modules', 'links.json'), 'utf8'))
+    if (links.length > 0) restoreLinks(links, nodeModulesPath)
 
-  restoreModifiedFiles(path.join(dir, 'node_modules', 'modified'), nodeModulesPath)
+    restoreModifiedFiles(path.join(dir, 'node_modules', 'modified'), nodeModulesPath)
+    conflicts = [...conflicts, ...restoreModuleDiffs(dir, nodeModulesPath)]
 
-  const deepPath = path.join(dir, 'deep')
-  if (fs.existsSync(deepPath)) {
-    const deepMeta = JSON.parse(fs.readFileSync(path.join(deepPath, 'meta.json'), 'utf8'))
-    for (const { depPath, depSlug } of deepMeta) {
-      const depDir = path.join(deepPath, depSlug)
-      const depNm = path.join(depPath, 'node_modules')
-      const linksFile = path.join(depDir, 'links.json')
-      if (fs.existsSync(linksFile)) {
-        const depLinks = JSON.parse(fs.readFileSync(linksFile, 'utf8'))
-        if (depLinks.length > 0) restoreLinks(depLinks, depNm)
+    const deepPath = path.join(dir, 'deep')
+    if (fs.existsSync(deepPath)) {
+      const deepMeta = JSON.parse(fs.readFileSync(path.join(deepPath, 'meta.json'), 'utf8'))
+      for (const { depPath, depSlug } of deepMeta) {
+        const depDir = path.join(deepPath, depSlug)
+        const depNm = path.join(depPath, 'node_modules')
+        const linksFile = path.join(depDir, 'links.json')
+        if (fs.existsSync(linksFile)) {
+          const depLinks = JSON.parse(fs.readFileSync(linksFile, 'utf8'))
+          if (depLinks.length > 0) restoreLinks(depLinks, depNm)
+        }
+        restoreModifiedFiles(path.join(depDir, 'modified'), depNm)
       }
-      restoreModifiedFiles(path.join(depDir, 'modified'), depNm)
     }
+  } catch (err) {
+    // The checkout was clean before, so put it back that way; the snapshot is
+    // untouched and the restore can be retried
+    rollback(repoRoot, switched && currentBranchName)
+    throw wrnError(
+      err.code || 'RESTORE_FAILED',
+      `Restore failed and the working directory was rolled back: ${err.message}`
+    )
   }
 
   if (conflicts.length) {
@@ -289,6 +336,25 @@ function intoRoot(into) {
   const root = findRepoRoot(abs)
   if (!root) throw wrnError('NOT_A_REPO', `${into} is not inside a git repository`)
   return root
+}
+
+// Applies stored node_modules diffs to the installed files. Returns the files
+// whose diff no longer fits (left untouched), as conflicts.
+function restoreModuleDiffs(dir, nodeModulesPath) {
+  const indexFile = path.join(dir, 'node_modules', 'diffs.json')
+  if (!fs.existsSync(indexFile)) return []
+  const failed = []
+  for (const { file, patch } of JSON.parse(fs.readFileSync(indexFile, 'utf8'))) {
+    const diff = fs.readFileSync(path.join(dir, 'node_modules', 'diffs', patch))
+    if (!applyModuleDiff(diff, nodeModulesPath, file)) failed.push(`node_modules/${file}`)
+  }
+  return failed
+}
+
+function rollback(repoRoot, branch) {
+  spawnSync('git', ['reset', '--hard', '-q'], { cwd: repoRoot })
+  spawnSync('git', ['clean', '-fdq'], { cwd: repoRoot })
+  if (branch) spawnSync('git', ['checkout', '-q', branch], { cwd: repoRoot })
 }
 
 // Where to restore a repo: its original checkout if that still is one, else
@@ -439,7 +505,8 @@ export function recapture(
     try {
       cleanWorkingDirectory(res.repoRoot, res.links, res.modified)
     } catch (err) {
-      throw new Error(
+      throw wrnError(
+        'CLEAN_FAILED',
         `Stash saved, but cleaning the working directory failed: ${err.message.trim()}\n` +
           'Your changes are safe in the session. Finish cleaning by hand (e.g. `npm i`).'
       )
@@ -495,7 +562,7 @@ export function exportSession(sessionName, outputPath) {
   let name
 
   if (sessionName) {
-    name = sessionName
+    name = validateSessionName(sessionName)
     if (!fs.existsSync(path.join(sessionsDir, name))) throw new Error(`Session "${name}" not found`)
   } else {
     const session = mostRecentSession()
@@ -504,7 +571,7 @@ export function exportSession(sessionName, outputPath) {
   }
 
   const out = outputPath || path.join(process.cwd(), `${name}.wrn.tar.gz`)
-  execSync(`tar -czf "${out}" -C "${sessionsDir}" "${name}"`)
+  execFileSync('tar', ['-czf', out, '-C', sessionsDir, '--', name])
   return { name, outputPath: out }
 }
 
@@ -513,13 +580,14 @@ export function importSession(tarPath) {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wrn-import-'))
   let sessionName
   try {
-    execSync(`tar -xzf "${tarPath}" -C "${tempDir}"`)
-    const [extracted] = fs.readdirSync(tempDir)
-    sessionName = extracted
+    execFileSync('tar', ['-xzf', tarPath, '-C', tempDir])
+    const extracted = fs.readdirSync(tempDir)
+    if (extracted.length !== 1) throw new Error(`${tarPath} is not a wrn export`)
+    sessionName = validateSessionName(extracted[0])
     const destDir = path.join(sessionsDir, sessionName)
     if (fs.existsSync(destDir)) throw new Error(`Session "${sessionName}" already exists locally`)
     fs.mkdirSync(sessionsDir, { recursive: true })
-    fs.renameSync(path.join(tempDir, extracted), destDir)
+    fs.renameSync(path.join(tempDir, sessionName), destDir)
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true })
   }

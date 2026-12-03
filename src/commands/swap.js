@@ -1,40 +1,38 @@
-import { command, arg, summary } from 'paparam'
+import { command, arg, flag, summary } from 'paparam'
+import { wrnError } from '../lib/errors.js'
 import { recapture, restoreSession } from '../lib/snapshot.js'
-import { printRestoreResults } from '../lib/report.js'
+import { printRestoreResults, printJSON, fail } from '../lib/report.js'
 import { bold, cyan, yellow, gray, green, red } from '../lib/color.js'
 import { initStorageDir } from '../lib/config.js'
 import {
   activeSession,
   setActiveSession,
   readSession,
-  getSessionStashDir
+  getSessionStashDir,
+  captureExtras
 } from '../lib/sessions.js'
 
 export const swapCmd = command(
   'swap',
   summary('Save current session and switch to another'),
   arg('<name>', 'Session to swap to'),
+  flag('--json', 'Output results as JSON'),
   (cmd) => {
     initStorageDir(cmd)
+    const json = !!cmd.flags.json
+    const log = json ? () => {} : console.log
     try {
       const current = activeSession()
-      if (!current) {
-        console.log(`\n  ${gray('No active session to swap from.')}\n`)
-        return
-      }
+      if (!current) throw wrnError('NO_SESSION', 'No active session to swap from.')
 
       const target = cmd.args.name
       const targetSession = readSession(target)
-      if (!targetSession) {
-        console.log(`\n  ${gray('Session')} ${bold(target)} ${gray('not found.')}\n`)
-        return
-      }
+      if (!targetSession) throw wrnError('SESSION_NOT_FOUND', `Session "${target}" not found`)
 
       const currentSession = readSession(current)
 
-      console.log(
-        `\n  ${green('⇄')} ${bold('Swapping')} ${cyan(current)} ${gray('→')} ${cyan(target)}\n`
-      )
+      log(`\n  ${green('⇄')} ${bold('Swapping')} ${cyan(current)} ${gray('→')} ${cyan(target)}\n`)
+      const saved = []
 
       // Re-capture all repos in current session (update snapshots, clean working dirs)
       if (currentSession) {
@@ -42,25 +40,39 @@ export const swapCmd = command(
           const stashDir = getSessionStashDir(current, repoSlug)
           try {
             recapture(repoSlug, repoPath, stashDir, current, { clean: true })
-            console.log(`    ${gray('saved')}    ${cyan(repoSlug)}`)
+            saved.push({ repoSlug, repoPath, ok: true })
+            log(`    ${gray('saved')}    ${cyan(repoSlug)}`)
           } catch (err) {
-            console.log(`    ${red('!')} ${gray(err.message)}`)
+            saved.push({ repoSlug, repoPath, ok: false, error: err.message, code: err.code })
+            log(`    ${red('!')} ${gray(err.message)}`)
           }
         }
       }
 
-      console.log()
+      const extrasErrors = captureExtras(current)
+      for (const e of extrasErrors) log(`    ${red('!')} ${gray('extra not saved: ' + e)}`)
+
+      log()
 
       // Apply target session (keep its snapshot data intact). Goes through
       // restoreSession so removed worktrees resolve to another checkout.
-      printRestoreResults(restoreSession(target, { keep: true }).results)
-
+      const restored = restoreSession(target, { keep: true })
       setActiveSession(target)
+      if (restored.failed || saved.some((s) => !s.ok)) process.exitCode = 1
 
+      if (json) {
+        return printJSON({
+          from: current,
+          to: target,
+          saved,
+          ...(extrasErrors.length && { extrasErrors }),
+          restored
+        })
+      }
+      printRestoreResults(restored.results)
       console.log()
     } catch (err) {
-      console.error(`\n  ${bold('\x1b[31mError:\x1b[0m')} ${err.message}\n`)
-      process.exit(1)
+      fail(cmd, err)
     }
   }
 )

@@ -16,6 +16,7 @@ import { statusCmd } from '../src/commands/status.js'
 import { exportCmd } from '../src/commands/export.js'
 import { importCmd } from '../src/commands/import.js'
 import { diffCmd } from '../src/commands/diff.js'
+import { capabilitiesCmd } from '../src/commands/capabilities.js'
 
 const main = command(
   'rabbit-warren',
@@ -38,6 +39,7 @@ const main = command(
   statusCmd,
   exportCmd,
   importCmd,
+  capabilitiesCmd,
   () => console.log(main.help())
 )
 

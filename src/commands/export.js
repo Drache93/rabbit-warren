@@ -1,8 +1,15 @@
 import { command, arg, flag, summary } from 'paparam'
 import { exportSession, capture, recapture, isParked } from '../lib/snapshot.js'
 import { bold, cyan, gray, green } from '../lib/color.js'
+import { printJSON, fail } from '../lib/report.js'
 import { initStorageDir } from '../lib/config.js'
-import { activeSession, readSession, getSessionStashDir, deleteSession } from '../lib/sessions.js'
+import {
+  activeSession,
+  readSession,
+  getSessionStashDir,
+  deleteSession,
+  captureExtras
+} from '../lib/sessions.js'
 import { makeRepoSlug, deleteStash } from '../lib/storage.js'
 import fs from 'node:fs'
 import { getRepoRoot, isWorkingDirClean } from '../lib/git.js'
@@ -13,6 +20,7 @@ export const exportCmd = command(
   arg('[name]', 'Session to export (default: most recent)'),
   arg('[output]', 'Output path (default: ./<name>.wrn.tar.gz)'),
   flag('--current', 'Snapshot the current state first, without cleaning (non-destructive)'),
+  flag('--json', 'Output result as JSON'),
   (cmd) => {
     initStorageDir(cmd)
     try {
@@ -44,10 +52,13 @@ export const exportCmd = command(
             }
             recapture(repoSlug, repoPath, stashDir, name, { clean: false })
           }
+          const errors = captureExtras(name)
+          if (errors.length) throw new Error(`Could not save extras: ${errors.join('; ')}`)
         }
 
         const { outputPath } = exportSession(name, cmd.args.output)
         if (!session) deleteSession(name)
+        if (cmd.flags.json) return printJSON({ session: name, file: outputPath, kept: !!session })
 
         console.log(
           `\n  ${green('↗')} ${bold('Exported')} ${cyan(name)} ${gray(session ? '(session updated)' : '(snapshot not kept)')}`
@@ -57,11 +68,11 @@ export const exportCmd = command(
       }
 
       const { name, outputPath } = exportSession(cmd.args.name, cmd.args.output)
+      if (cmd.flags.json) return printJSON({ session: name, file: outputPath })
       console.log(`\n  ${green('↗')} ${bold('Exported')} ${cyan(name)}`)
       console.log(`    ${gray('file')}  ${outputPath}\n`)
     } catch (err) {
-      console.error(`\n  ${bold('\x1b[31mError:\x1b[0m')} ${err.message}\n`)
-      process.exit(1)
+      fail(cmd, err)
     }
   }
 )
