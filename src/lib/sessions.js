@@ -27,12 +27,19 @@ export function validateSessionName(name) {
   return name
 }
 
+export function validateRepoSlug(slug) {
+  if (typeof slug !== 'string' || !slug || slug.startsWith('.') || /[/\\\x00]/.test(slug)) {
+    throw wrnError('INVALID_REPO', `Invalid repo id ${JSON.stringify(slug)}`)
+  }
+  return slug
+}
+
 function sessionDir(name) {
   return path.join(getSessionsDir(), validateSessionName(name))
 }
 
 export function getSessionStashDir(sessionName, repoSlug) {
-  return path.join(sessionDir(sessionName), repoSlug)
+  return path.join(sessionDir(sessionName), validateRepoSlug(repoSlug))
 }
 
 export function getExtrasDir(sessionName) {

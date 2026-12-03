@@ -29,7 +29,8 @@ import {
   SKIP_PKG_DIRS,
   baselinedChanges,
   moduleDiff,
-  applyModuleDiff
+  applyModuleDiff,
+  restoreCollisions
 } from './modules.js'
 import { makeRepoSlug, readMeta, deleteStash } from './storage.js'
 import {
@@ -39,7 +40,8 @@ import {
   writeSession,
   mostRecentSession,
   restoreExtras,
-  validateSessionName
+  validateSessionName,
+  validateRepoSlug
 } from './sessions.js'
 import { captureVersions } from './lockfile.js'
 import { wrnError } from './errors.js'
@@ -256,6 +258,27 @@ export function restore(
     throw wrnError('DIRTY', 'Working directory is not clean. Run `wrn stash` or `git stash` first.')
   }
 
+  // node_modules isn't covered by git status: refuse before touching anything
+  // if the restore would overwrite edits made there since the stash
+  const savedLinks = JSON.parse(
+    fs.readFileSync(path.join(dir, 'node_modules', 'links.json'), 'utf8')
+  )
+  const collisions = restoreCollisions(
+    path.join(dir, 'node_modules', 'modified'),
+    savedLinks,
+    nodeModulesPath
+  )
+  if (collisions.length) {
+    throw wrnError(
+      'NODE_MODULES_EDITED',
+      'These node_modules files were edited since the stash and the restore would overwrite them: ' +
+        collisions.map((f) => 'node_modules/' + f).join(', ') +
+        '. Save or undo those edits (e.g. reinstall the package), then retry.'
+    )
+  }
+  // Untracked files present now; a rollback removes only what the restore added
+  const untrackedBefore = untrackedSet(repoRoot)
+
   const currentBranchName = currentBranch(repoRoot)
   const switched = !stay && meta.branch !== currentBranchName
   if (switched) checkoutBranch(meta.branch, repoRoot, meta.base)
@@ -291,7 +314,7 @@ export function restore(
   } catch (err) {
     // The checkout was clean before, so put it back that way; the snapshot is
     // untouched and the restore can be retried
-    rollback(repoRoot, switched && currentBranchName)
+    rollback(repoRoot, switched && currentBranchName, untrackedBefore)
     throw wrnError(
       err.code || 'RESTORE_FAILED',
       `Restore failed and the working directory was rolled back: ${err.message}`
@@ -351,9 +374,22 @@ function restoreModuleDiffs(dir, nodeModulesPath) {
   return failed
 }
 
-function rollback(repoRoot, branch) {
+function untrackedSet(repoRoot) {
+  const res = spawnSync('git', ['ls-files', '-z', '--others', '--exclude-standard'], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+    maxBuffer: 1024 * 1024 * 1024
+  })
+  return new Set((res.stdout || '').split('\0').filter(Boolean))
+}
+
+// Never `git clean`: with `untracked: false` (or files that appeared mid-way)
+// untracked files the user had must survive a failed restore
+function rollback(repoRoot, branch, untrackedBefore) {
   spawnSync('git', ['reset', '--hard', '-q'], { cwd: repoRoot })
-  spawnSync('git', ['clean', '-fdq'], { cwd: repoRoot })
+  for (const f of untrackedSet(repoRoot)) {
+    if (!untrackedBefore.has(f)) fs.rmSync(path.join(repoRoot, f), { force: true })
+  }
   if (branch) spawnSync('git', ['checkout', '-q', branch], { cwd: repoRoot })
 }
 
@@ -474,6 +510,8 @@ export function recapture(
   session,
   { clean, deep, force = false, onSaved = null } = {}
 ) {
+  // First, so a snapshot put back from an interrupted swap is checked too
+  removeLeftovers(stashDir)
   if (isParked(stashDir) && !force) {
     throw wrnError(
       'PARKED',
@@ -482,7 +520,6 @@ export function recapture(
         'first (wrn pop / wrn apply), drop them (wrn drop --repo), or pass --force to discard them.'
     )
   }
-  removeLeftovers(stashDir)
   const tmpDir = `${stashDir}.new-${Date.now()}`
   const oldDir = `${stashDir}.old-${Date.now()}`
   let res
@@ -575,10 +612,15 @@ export function exportSession(sessionName, outputPath) {
   return { name, outputPath: out }
 }
 
-export function importSession(tarPath) {
+// Imports an exported session. Extra files from the archive are dropped
+// unless withExtras: they name absolute paths on this machine (e.g. a crafted
+// export could overwrite ~/.bashrc on the next pop). Returns the session and
+// the extras that were left out.
+export function importSession(tarPath, { withExtras = false } = {}) {
   const sessionsDir = getSessionsDir()
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wrn-import-'))
   let sessionName
+  let skippedExtras = []
   try {
     execFileSync('tar', ['-xzf', tarPath, '-C', tempDir])
     const extracted = fs.readdirSync(tempDir)
@@ -586,10 +628,21 @@ export function importSession(tarPath) {
     sessionName = validateSessionName(extracted[0])
     const destDir = path.join(sessionsDir, sessionName)
     if (fs.existsSync(destDir)) throw new Error(`Session "${sessionName}" already exists locally`)
+    const imported = path.join(tempDir, sessionName)
+    const session = JSON.parse(fs.readFileSync(path.join(imported, 'session.json'), 'utf8'))
+    if (session.name !== sessionName) throw new Error('Invalid session archive')
+    for (const slug of Object.keys(session.repos || {})) validateRepoSlug(slug)
+    for (const r of Object.values(session.repos || {})) validateRepoSlug(r.repoSlug)
+    if (!withExtras && (session.extras || []).length) {
+      skippedExtras = session.extras.map((e) => e.originalPath)
+      session.extras = []
+      fs.rmSync(path.join(imported, '__extras__'), { recursive: true, force: true })
+      fs.writeFileSync(path.join(imported, 'session.json'), JSON.stringify(session, null, 2))
+    }
     fs.mkdirSync(sessionsDir, { recursive: true })
     fs.renameSync(path.join(tempDir, sessionName), destDir)
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true })
   }
-  return readSession(sessionName)
+  return { session: readSession(sessionName), skippedExtras }
 }

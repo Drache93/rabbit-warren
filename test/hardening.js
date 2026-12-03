@@ -8,7 +8,9 @@ import { execSync, spawnSync } from 'node:child_process'
 const tmpHome = process.env.WRN_HOME || fs.mkdtempSync(path.join(os.tmpdir(), 'wrn-test-hard-'))
 process.env.WRN_HOME = tmpHome
 
-const { captureModified, restoreModifiedFiles } = await import('../src/lib/modules.js')
+const { captureModified, restoreModifiedFiles, moduleDiff, applyModuleDiff, restoreCollisions } =
+  await import('../src/lib/modules.js')
+const { exportSession, importSession } = await import('../src/lib/snapshot.js')
 const { installCommand } = await import('../src/lib/git.js')
 const {
   validateSessionName,
@@ -141,4 +143,107 @@ test('checkout falls back to a 3-way merge when the file moved on', (t) => {
   t.is(res.status, 0, res.stdout + res.stderr)
   t.is(res.json.patch, 'merged')
   t.is(fs.readFileSync(path.join(repo, 'f.txt'), 'utf8'), 'a\nB\nc\nd\nE\nf\ng\n')
+})
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+function pkgDir(name) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wrn-test-' + name + '-'))
+  const nm = path.join(dir, 'node_modules')
+  fs.mkdirSync(path.join(nm, 'pkg'), { recursive: true })
+  fs.writeFileSync(path.join(nm, 'pkg/package.json'), '{"name":"pkg","version":"1.0.0"}')
+  fs.writeFileSync(path.join(nm, 'pkg/index.js'), 'x\n')
+  for (const f of ['package.json', 'index.js']) {
+    fs.utimesSync(path.join(nm, 'pkg', f), new Date('1985-10-26'), new Date('1985-10-26'))
+  }
+  return { dir, nm }
+}
+
+test('a stored diff keeps content that looks like the temp paths', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wrn-test-hdr-'))
+  const base = path.join(dir, 'base.js')
+  const cur = path.join(dir, 'cur.js')
+  fs.writeFileSync(base, 'a\n')
+  fs.writeFileSync(cur, 'a\nconst q = "metadata/old/file" + "b/new/x"\n')
+  const patch = moduleDiff(base, cur, 'pkg/index.js')
+  const nm = path.join(dir, 'nm')
+  fs.mkdirSync(path.join(nm, 'pkg'), { recursive: true })
+  fs.writeFileSync(path.join(nm, 'pkg/index.js'), 'a\n')
+  t.ok(applyModuleDiff(patch, nm, 'pkg/index.js'))
+  t.is(fs.readFileSync(path.join(nm, 'pkg/index.js'), 'utf8'), fs.readFileSync(cur, 'utf8'))
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('a rename-saved package.json is detected, and hardlinks are not edits', async (t) => {
+  const { dir, nm } = pkgDir('pj')
+  // pnpm: hardlinked from an older store; linking moves ctime, not mtime
+  const store = path.join(dir, 'store.js')
+  fs.writeFileSync(store, 'stored\n')
+  fs.utimesSync(store, new Date('1985-10-26'), new Date('1985-10-26'))
+  await sleep(2100)
+  fs.linkSync(store, path.join(nm, 'pkg/linked.js'))
+  t.alike(captureModified(nm), [], 'nothing edited yet')
+
+  await sleep(1100)
+  const tmp = path.join(nm, 'pkg/.package.json.tmp')
+  fs.writeFileSync(tmp, '{"name":"pkg","version":"1.0.0","main":"x"}')
+  fs.renameSync(tmp, path.join(nm, 'pkg/package.json'))
+  t.alike(
+    captureModified(nm).map((m) => m.file),
+    [path.join('pkg', 'package.json')]
+  )
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('a restore refuses to overwrite node_modules edits made after the stash', async (t) => {
+  const { dir, nm } = pkgDir('coll')
+  const snap = path.join(dir, 'snap')
+  fs.mkdirSync(path.join(snap, 'pkg'), { recursive: true })
+  fs.writeFileSync(path.join(snap, 'pkg/index.js'), 'stashed edit\n')
+  t.alike(restoreCollisions(snap, [], nm), [], 'untouched install: no collision')
+  await sleep(1100)
+  fs.writeFileSync(path.join(nm, 'pkg/index.js'), 'newer edit\n')
+  t.alike(restoreCollisions(snap, [], nm), [path.join('pkg', 'index.js')])
+  t.alike(restoreCollisions(path.join(dir, 'none'), [{ package: 'pkg' }], nm), [
+    path.join('pkg', 'index.js')
+  ])
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('import leaves out extra files unless asked, and rejects bad repo ids', (t) => {
+  const victim = fs.mkdtempSync(path.join(os.tmpdir(), 'wrn-test-victim-'))
+  const file = path.join(victim, '.bashrc')
+  fs.writeFileSync(file, 'original\n')
+  setActiveSession('hd-exp')
+  addExtra('hd-exp', file)
+  captureExtra('hd-exp', file)
+  const out = path.join(victim, 'x.wrn.tar.gz')
+  exportSession('hd-exp', out)
+  fs.rmSync(path.join(tmpHome, 'sessions', 'hd-exp'), { recursive: true, force: true })
+  const res = importSession(out)
+  t.alike(res.skippedExtras, [file])
+  t.alike(res.session.extras, [])
+  t.absent(fs.existsSync(path.join(tmpHome, 'sessions/hd-exp/__extras__')))
+
+  const bad = path.join(tmpHome, 'sessions', 'hd-bad')
+  fs.mkdirSync(bad, { recursive: true })
+  fs.writeFileSync(
+    path.join(bad, 'session.json'),
+    JSON.stringify({ name: 'hd-bad', repos: { '../../x': { repoSlug: '../../x' } } })
+  )
+  const out2 = path.join(victim, 'bad.wrn.tar.gz')
+  exportSession('hd-bad', out2)
+  fs.rmSync(bad, { recursive: true, force: true })
+  t.exception(() => importSession(out2), /Invalid repo id/)
+  fs.rmSync(victim, { recursive: true, force: true })
+})
+
+test('track refuses a node_modules wrn does not snapshot', (t) => {
+  const ws = path.join(repo, 'packages/a/node_modules/dep')
+  fs.mkdirSync(ws, { recursive: true })
+  fs.writeFileSync(path.join(ws, 'index.js'), 'x\n')
+  const res = wrn(['track', path.join(ws, 'index.js'), '--json'])
+  t.is(res.status, 1)
+  t.is(res.json.code, 'UNSUPPORTED_PATH')
+  fs.rmSync(path.join(repo, 'packages'), { recursive: true, force: true })
 })

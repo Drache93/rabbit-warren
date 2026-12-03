@@ -102,7 +102,7 @@ wrn export auth-refactor           # → auth-refactor.wrn.tar.gz
 # snapshot current state, export, and discard the snapshot
 wrn export --current
 
-# import and apply on another machine
+# import and apply on another machine (extra files are left out unless --with-extras)
 wrn import auth-refactor.wrn.tar.gz
 ```
 
@@ -129,7 +129,7 @@ Snapshots record the repo's root commit, so when the original path is gone `pop`
 
 ### Scripting
 
-Every command accepts `--json`. `wrn capabilities --json` prints the version and supported features, without touching any session; use it to detect wrn. `show --json <field>` filters the output, and `show --json name --json repos` (or `--json name,repos`) picks several fields (an unknown field is an `UNKNOWN_FIELD` error). Errors, including usage errors, are printed as `{ "error": "...", "code": "..." }` with exit code 1. Codes: `PARKED`, `DIRTY`, `CLEAN_FAILED` (the stash was saved but cleaning the working directory failed), `NOT_A_REPO`, `SESSION_NOT_FOUND`, `INVALID_SESSION_NAME`, `NO_SESSION`, `NOT_TRACKED`, `NO_CHANGES`, `SNAPSHOT_NOT_FOUND`, `CHECKOUT_GONE`, `NOT_A_CHECKOUT`, `PATH_NOT_FOUND`, `BRANCH_IN_USE`, `REPO_NOT_FOUND`, `RESTORE_FAILED`, `UNKNOWN_FIELD`, `USAGE`. `pop`/`apply` exit 1 when any repo failed to restore (each failed result carries its own `code`); conflicts are not a failure, so check `conflicted`.
+Every command accepts `--json`. `wrn capabilities --json` prints the version and supported features, without touching any session; use it to detect wrn. `show --json <field>` filters the output, and `show --json name --json repos` (or `--json name,repos`) picks several fields (an unknown field is an `UNKNOWN_FIELD` error). Errors, including usage errors, are printed as `{ "error": "...", "code": "..." }` with exit code 1. Codes: `PARKED`, `DIRTY`, `CLEAN_FAILED` (the stash was saved but cleaning the working directory failed), `NOT_A_REPO`, `SESSION_NOT_FOUND`, `INVALID_SESSION_NAME`, `NO_SESSION`, `NOT_TRACKED`, `NO_CHANGES`, `SNAPSHOT_NOT_FOUND`, `CHECKOUT_GONE`, `NOT_A_CHECKOUT`, `PATH_NOT_FOUND`, `BRANCH_IN_USE`, `REPO_NOT_FOUND`, `RESTORE_FAILED`, `NODE_MODULES_EDITED` (the restore would overwrite `node_modules` edits made since the stash; nothing was changed), `INVALID_REPO`, `UNSUPPORTED_PATH`, `UNKNOWN_FIELD`, `USAGE`. `pop`/`apply` exit 1 when any repo failed to restore (each failed result carries its own `code`); conflicts are not a failure, so check `conflicted`.
 
 ## What gets stashed
 
@@ -148,7 +148,7 @@ Sessions live at `~/.rabbit-warren/sessions/<name>/` — outside the repo, safe 
 
 Run `wrn track node_modules/<pkg>/<file>` before editing a file in `node_modules`. It saves the original, together with the package version. A stash then stores only your diff, and a restore applies it to whatever version is installed by then, so an upgrade in between isn't undone. If the diff no longer fits, the file is left as installed, listed under `conflicts`, and the snapshot is kept. Files you didn't track, or whose package version changed since tracking, are stored whole as before. Nothing is ever downloaded.
 
-If a restore fails part-way, the checkout is rolled back to the clean state it was in, and the snapshot is kept for a retry.
+If a restore fails part-way, the checkout is rolled back to the clean state it was in (untracked files you had are kept), and the snapshot is kept for a retry. A restore that would overwrite `node_modules` files you edited since the stash refuses to start.
 
 ## Config
 
@@ -170,7 +170,7 @@ Optional, at `$WRN_CONFIG` or `~/.config/rabbit-warren/config.json` (`$XDG_CONFI
 
 - `stash` always leaves the working directory clean (`git status` shows nothing)
 - The package manager's install runs automatically after stash when `node_modules` were modified (pnpm, yarn or bun from the lockfile, else `npm install`, with `--no-package-lock` when the repo has no `package-lock.json`)
-- An edited `node_modules` file is found by its timestamps: changed since it was created, or modified after its package was installed (editors that save by writing a new file and renaming it are covered)
+- An edited `node_modules` file is found by its timestamps: modified after its package was installed (however the editor saves it, `package.json` included). pnpm's hardlinked files don't count as edits. Not captured: deleted files, symlinks and `.node` binaries inside packages, which the reinstall puts back as installed
 - Restores replace files rather than writing into them, so hardlinked files (pnpm's store) are never changed
 - Tracked extra files and folders are saved again on every `stash`, `swap` and `export --current`
 - `checkout` falls back to a 3-way merge when the file changed since the snapshot

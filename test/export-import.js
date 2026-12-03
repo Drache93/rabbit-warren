@@ -81,7 +81,7 @@ test('importSession restores session data from archive', (t) => {
   fs.rmSync(path.join(getSessionsDir(), sessionName), { recursive: true, force: true })
   t.is(readSession(sessionName), null, 'session should be gone before import')
 
-  const session = importSession(outPath)
+  const { session } = importSession(outPath)
 
   t.is(session.name, sessionName, 'imported session name should match')
   t.ok(session.repos[slug], 'imported session should contain the repo')
