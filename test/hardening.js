@@ -352,3 +352,59 @@ test('untrack refuses to drop parked work; stash skips nested repos', (t) => {
   execSync('git init -q sub && git -C sub commit -q --allow-empty -m x', { cwd: r })
   t.is(wrn(['stash', 'hd-nested', '--json'], r).status, 0, 'nested repo does not break stash')
 })
+
+test('archives: symlinks where a restore would write through them are refused', (t) => {
+  const r = stashedRepo('hd-sym')
+  const victim = fs.mkdtempSync(path.join(os.tmpdir(), 'wrn-test-victim3-'))
+  const sdir = path.join(tmpHome, 'sessions', 'hd-sym')
+  const slug = fs.readdirSync(sdir).find((n) => n !== 'session.json')
+  fs.mkdirSync(path.join(sdir, slug, 'untracked'), { recursive: true })
+  fs.symlinkSync(victim, path.join(sdir, slug, 'untracked/node_modules'))
+  fs.mkdirSync(path.join(sdir, slug, 'node_modules/modified/x'), { recursive: true })
+  fs.writeFileSync(path.join(sdir, slug, 'node_modules/modified/x/pwn.js'), 'PWNED\n')
+  const out = path.join(victim, '..', path.basename(victim) + '.wrn.tar.gz')
+  exportSession('hd-sym', out)
+
+  // Even without import (a tampered local session), the restore refuses
+  const pop = wrn(['pop', 'hd-sym', '--json'], r)
+  t.is(pop.status, 1)
+  t.absent(fs.existsSync(path.join(victim, 'x/pwn.js')), 'nothing written through the link')
+
+  fs.rmSync(sdir, { recursive: true, force: true })
+  t.exception(() => importSession(out), /untracked file under node_modules/)
+  t.absent(fs.existsSync(path.join(victim, 'x/pwn.js')))
+  fs.rmSync(victim, { recursive: true, force: true })
+})
+
+test('archives: a repo key that differs from its slug is refused', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wrn-test-key-'))
+  const sdir = path.join(tmpHome, 'sessions', 'hd-key')
+  fs.mkdirSync(path.join(sdir, 'repo-abc'), { recursive: true })
+  fs.writeFileSync(
+    path.join(sdir, 'session.json'),
+    JSON.stringify({ name: 'hd-key', repos: { 'other-1': { repoSlug: 'repo-abc' } } })
+  )
+  const out = path.join(dir, 'k.wrn.tar.gz')
+  exportSession('hd-key', out)
+  fs.rmSync(sdir, { recursive: true, force: true })
+  t.exception(() => importSession(out), /repo id mismatch/)
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('an edit to a package whose only top-level file is package.json is detected', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wrn-test-onlypj-'))
+  const nm = path.join(dir, 'node_modules')
+  fs.mkdirSync(path.join(nm, 'pkg/lib'), { recursive: true })
+  fs.writeFileSync(path.join(nm, 'pkg/package.json'), '{"name":"pkg"}')
+  fs.writeFileSync(path.join(nm, 'pkg/lib/index.js'), 'x\n')
+  for (const f of ['package.json', 'lib/index.js']) {
+    fs.utimesSync(path.join(nm, 'pkg', f), new Date('1985-10-26'), new Date('1985-10-26'))
+  }
+  await sleep(1100)
+  fs.writeFileSync(path.join(nm, 'pkg/package.json'), '{"name":"pkg","main":"x"}')
+  t.alike(
+    captureModified(nm).map((m) => m.file),
+    [path.join('pkg', 'package.json')]
+  )
+  fs.rmSync(dir, { recursive: true, force: true })
+})
