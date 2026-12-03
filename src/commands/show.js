@@ -55,7 +55,7 @@ export const showCmd = command(
 
       if (wantsJSON(cmd)) {
         // --json repos or --json name,repos
-        const fields = typeof cmd.flags.json === 'string' ? cmd.flags.json.split(',') : []
+        const fields = jsonFields()
         for (const f of fields) {
           if (!(f in fullOutput)) {
             throw wrnError(
@@ -98,6 +98,20 @@ export const showCmd = command(
     }
   }
 )
+
+// --json name --json repos (gh style), or --json name,repos. paparam keeps
+// only the last value of a repeated flag, so read them from argv.
+function jsonFields() {
+  const argv = process.argv
+  const fields = []
+  argv.forEach((a, i) => {
+    let v = null
+    if (a.startsWith('--json=')) v = a.slice(7)
+    else if (a === '--json' && argv[i + 1] && !argv[i + 1].startsWith('-')) v = argv[i + 1]
+    if (v) fields.push(...v.split(',').filter(Boolean))
+  })
+  return fields
+}
 
 function printRepo(repoSlug, meta, stashed) {
   const date = new Date(meta.timestamp).toLocaleString()

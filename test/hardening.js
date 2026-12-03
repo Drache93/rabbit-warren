@@ -126,6 +126,8 @@ test('show --json with several fields, and an unknown field is an error', (t) =>
   t.is(wrn(['stash', 'hd-show', '--json']).status, 0)
   const two = wrn(['show', 'hd-show', '--json', 'name,extras'])
   t.alike(two.json, { name: 'hd-show', extras: [] })
+  const repeated = wrn(['show', 'hd-show', '--json', 'name', '--json', 'extras'])
+  t.alike(repeated.json, { name: 'hd-show', extras: [] })
   const bad = wrn(['show', 'hd-show', '--json', 'nope'])
   t.is(bad.status, 1)
   t.is(bad.json.code, 'UNKNOWN_FIELD')

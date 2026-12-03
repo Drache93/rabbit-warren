@@ -129,7 +129,7 @@ Snapshots record the repo's root commit, so when the original path is gone `pop`
 
 ### Scripting
 
-Every command accepts `--json`. `wrn capabilities --json` prints the version and supported features, without touching any session; use it to detect wrn. `show --json <field>` filters the output, and `show --json name,repos` picks several fields (an unknown field is an `UNKNOWN_FIELD` error). Errors, including usage errors, are printed as `{ "error": "...", "code": "..." }` with exit code 1. Codes: `PARKED`, `DIRTY`, `CLEAN_FAILED` (the stash was saved but cleaning the working directory failed), `NOT_A_REPO`, `SESSION_NOT_FOUND`, `INVALID_SESSION_NAME`, `NO_SESSION`, `NOT_TRACKED`, `NO_CHANGES`, `SNAPSHOT_NOT_FOUND`, `CHECKOUT_GONE`, `NOT_A_CHECKOUT`, `PATH_NOT_FOUND`, `BRANCH_IN_USE`, `REPO_NOT_FOUND`, `RESTORE_FAILED`, `UNKNOWN_FIELD`, `USAGE`. `pop`/`apply` exit 1 when any repo failed to restore (each failed result carries its own `code`); conflicts are not a failure, so check `conflicted`.
+Every command accepts `--json`. `wrn capabilities --json` prints the version and supported features, without touching any session; use it to detect wrn. `show --json <field>` filters the output, and `show --json name --json repos` (or `--json name,repos`) picks several fields (an unknown field is an `UNKNOWN_FIELD` error). Errors, including usage errors, are printed as `{ "error": "...", "code": "..." }` with exit code 1. Codes: `PARKED`, `DIRTY`, `CLEAN_FAILED` (the stash was saved but cleaning the working directory failed), `NOT_A_REPO`, `SESSION_NOT_FOUND`, `INVALID_SESSION_NAME`, `NO_SESSION`, `NOT_TRACKED`, `NO_CHANGES`, `SNAPSHOT_NOT_FOUND`, `CHECKOUT_GONE`, `NOT_A_CHECKOUT`, `PATH_NOT_FOUND`, `BRANCH_IN_USE`, `REPO_NOT_FOUND`, `RESTORE_FAILED`, `UNKNOWN_FIELD`, `USAGE`. `pop`/`apply` exit 1 when any repo failed to restore (each failed result carries its own `code`); conflicts are not a failure, so check `conflicted`.
 
 ## What gets stashed
 
@@ -149,6 +149,22 @@ Sessions live at `~/.rabbit-warren/sessions/<name>/` — outside the repo, safe 
 Run `wrn track node_modules/<pkg>/<file>` before editing a file in `node_modules`. It saves the original, together with the package version. A stash then stores only your diff, and a restore applies it to whatever version is installed by then, so an upgrade in between isn't undone. If the diff no longer fits, the file is left as installed, listed under `conflicts`, and the snapshot is kept. Files you didn't track, or whose package version changed since tracking, are stored whole as before. Nothing is ever downloaded.
 
 If a restore fails part-way, the checkout is rolled back to the clean state it was in, and the snapshot is kept for a retry.
+
+## Config
+
+Optional, at `$WRN_CONFIG` or `~/.config/rabbit-warren/config.json` (`$XDG_CONFIG_HOME` respected):
+
+```json
+{
+  "storageDir": "~/.rabbit-warren",
+  "untracked": true,
+  "installCommand": "pnpm install"
+}
+```
+
+- `storageDir`: where sessions live. `-d <dir>` and `$WRN_HOME` take precedence.
+- `untracked`: `false` leaves untracked files alone: not stashed, and not removed when cleaning.
+- `installCommand`: how to reinstall `node_modules` after a stash that edited them. Default: from the lockfile.
 
 ## Notes
 
