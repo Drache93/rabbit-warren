@@ -106,6 +106,29 @@ wrn import auth-refactor.wrn.tar.gz
 
 ---
 
+### Worktrees
+
+Park a worktree instead of keeping it around: stash it, remove it, and restore the work in any other checkout of the same repo later.
+
+```sh
+cd ~/dev/app-feature-x
+wrn stash feature-x
+cd ~/dev/app && git worktree remove ../app-feature-x
+
+# later, from any checkout of the repo
+wrn pop feature-x
+```
+
+Snapshots record the repo's root commit, so when the original path is gone `pop`/`apply`/`import` restore into the checkout you run them from. You can also pick one explicitly with `--into <path>`.
+
+- If the saved branch no longer exists, it is recreated from the commit the work was based on.
+- If the branch is checked out in another worktree, restore with `--stay` to apply onto the current branch instead.
+- If the code has moved on since the stash, the patch is 3-way merged. Conflicts are reported, and the snapshot is kept until you `wrn drop` it.
+
+### Scripting
+
+`stash`, `pop`, `apply`, `import`, `list`, `status` and `session` accept `--json`. Errors are printed as `{ "error": "..." }` with exit code 1. `pop`/`apply` also exit 1 when any repo failed to restore.
+
 ## What gets stashed
 
 | Thing                            | How                                      |

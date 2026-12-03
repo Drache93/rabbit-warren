@@ -3,30 +3,36 @@ import { importSession, restoreSession } from '../lib/snapshot.js'
 import { bold, cyan, green } from '../lib/color.js'
 import { initStorageDir } from '../lib/config.js'
 import { setActiveSession } from '../lib/sessions.js'
-import { printRestoreResults } from '../lib/report.js'
+import { printRestoreResults, printJSON, fail } from '../lib/report.js'
+import { restoreFlags } from './pop.js'
 
 export const importCmd = command(
   'import',
   summary('Import a session from a .wrn.tar.gz file and apply it'),
   arg('<file>', 'Path to the .wrn.tar.gz file'),
+  ...restoreFlags(),
   (cmd) => {
     initStorageDir(cmd)
     try {
       const session = importSession(cmd.args.file)
       if (!session) throw new Error('Invalid session archive')
 
-      console.log(`\n  ${green('↙')} ${bold('Imported session')} ${cyan(session.name)}\n`)
-
-      // Applied, not popped: the imported snapshots stay until `wrn pop`/`wrn drop`
-      const res = restoreSession(session.name, { keep: true })
-      printRestoreResults(res.results)
+      // Applied, not popped: the imported snapshots stay until `wrn pop`/`wrn drop`.
+      // Paths from another machine fall back to the checkout you run this in.
+      const res = restoreSession(session.name, {
+        keep: true,
+        into: cmd.flags.into,
+        stay: !!cmd.flags.stay
+      })
       setActiveSession(session.name)
-
-      console.log()
       if (res.failed) process.exitCode = 1
+      if (cmd.flags.json) return printJSON(res)
+
+      console.log(`\n  ${green('↙')} ${bold('Imported session')} ${cyan(session.name)}\n`)
+      printRestoreResults(res.results)
+      console.log()
     } catch (err) {
-      console.error(`\n  ${bold('\x1b[31mError:\x1b[0m')} ${err.message}\n`)
-      process.exit(1)
+      fail(cmd, err)
     }
   }
 )

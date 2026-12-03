@@ -12,7 +12,10 @@ import {
   captureUntracked,
   cleanWorkingDirectory,
   isWorkingDirClean,
-  checkoutBranch
+  checkoutBranch,
+  rootCommit,
+  headCommit,
+  findRepoRoot
 } from './git.js'
 import {
   captureLinks,
@@ -132,6 +135,9 @@ export function capture(
     timestamp: Date.now(),
     repoPath: repoRoot,
     repoSlug: slug,
+    // Used to recognise other clones/worktrees of the same repo on restore
+    rootCommit: rootCommit(repoRoot),
+    base: headCommit(repoRoot),
     session,
     // parked: the changes now live only in this snapshot (the working dir was
     // cleaned). Overwriting a parked snapshot loses work, so recapture() refuses.
@@ -194,7 +200,12 @@ export function capture(
   return { name, meta, dir, slug, repoRoot, links, modified }
 }
 
-export function restore(_stashName, cwd = process.cwd(), stashDir, { keep = false } = {}) {
+export function restore(
+  _stashName,
+  cwd = process.cwd(),
+  stashDir,
+  { keep = false, stay = false } = {}
+) {
   const repoRoot = getRepoRoot(cwd)
   const nodeModulesPath = path.join(repoRoot, 'node_modules')
 
@@ -209,11 +220,11 @@ export function restore(_stashName, cwd = process.cwd(), stashDir, { keep = fals
   }
 
   const currentBranchName = currentBranch(repoRoot)
-  const switched = meta.branch !== currentBranchName
-  if (switched) checkoutBranch(meta.branch, repoRoot)
+  const switched = !stay && meta.branch !== currentBranchName
+  if (switched) checkoutBranch(meta.branch, repoRoot, meta.base)
 
   const patch = fs.readFileSync(path.join(dir, 'git.patch'))
-  applyPatch(patch, repoRoot)
+  const { threeWay, conflicts } = applyPatch(patch, repoRoot)
 
   restoreUntrackedFiles(path.join(dir, 'untracked'), repoRoot)
 
@@ -237,7 +248,8 @@ export function restore(_stashName, cwd = process.cwd(), stashDir, { keep = fals
     }
   }
 
-  if (keep) {
+  // With conflicts the snapshot is the only clean copy of the work, so keep it
+  if (keep || conflicts.length) {
     // The working dir now holds this state again, so recapturing over it is safe
     meta.parked = false
     fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify(meta, null, 2))
@@ -245,23 +257,74 @@ export function restore(_stashName, cwd = process.cwd(), stashDir, { keep = fals
     deleteStash(dir)
   }
 
-  return { name: meta.name, meta, switched }
+  return { name: meta.name, meta, switched, threeWay, conflicts, path: repoRoot }
+}
+
+// Where to restore a repo: its original checkout if that still is one, else
+// (or with `into`) another checkout of the same repo. This is what lets a
+// session stashed in a since-removed worktree come back in any other worktree.
+export function resolveTarget(repo, stashDir, { into = null, cwd = process.cwd() } = {}) {
+  const meta = readMeta(stashDir)
+  const same = (root) =>
+    meta.rootCommit ? rootCommit(root) === meta.rootCommit : root === meta.repoPath
+
+  if (into) {
+    const root = findRepoRoot(path.resolve(into))
+    if (root && same(root)) return root
+  }
+  for (const candidate of [repo.repoPath, cwd]) {
+    const root = fs.existsSync(candidate) ? findRepoRoot(candidate) : null
+    if (root && same(root)) return root
+  }
+  throw new Error(
+    `Original checkout ${repo.repoPath} is gone. ` +
+      'Run from another checkout of this repo, or pass --into <path>.'
+  )
 }
 
 // Restore every repo in a session. Without `keep`, a repo's snapshot is only
 // removed once it restored successfully, and the session itself is only
 // removed when nothing is left in it. Failed repos stay parked and retryable.
-export function restoreSession(name, { keep = false } = {}) {
+export function restoreSession(name, { keep = false, into = null, stay = false, cwd } = {}) {
   const session = readSession(name)
   if (!session) throw new Error(`Session "${name}" not found`)
+
+  if (into) {
+    const root = findRepoRoot(path.resolve(into))
+    const id = root && rootCommit(root)
+    const matches = Object.values(session.repos).some((repo) => {
+      try {
+        const meta = readMeta(getSessionStashDir(name, repo.repoSlug))
+        return meta.rootCommit ? meta.rootCommit === id : meta.repoPath === root
+      } catch {
+        return false
+      }
+    })
+    if (!matches) throw new Error(`${into} is not a checkout of any repo in session "${name}"`)
+  }
 
   const results = []
   for (const repo of Object.values(session.repos)) {
     const stashDir = getSessionStashDir(name, repo.repoSlug)
     try {
-      const { meta, switched } = restore(null, repo.repoPath, stashDir, { keep })
-      results.push({ ...repo, ok: true, branch: meta.branch, switched })
-      if (!keep) delete session.repos[repo.repoSlug]
+      const target = resolveTarget(repo, stashDir, { into, cwd })
+      const { meta, switched, threeWay, conflicts } = restore(null, target, stashDir, {
+        keep,
+        stay
+      })
+      const moved = target !== repo.repoPath
+      results.push({
+        ...repo,
+        ok: true,
+        path: target,
+        moved,
+        branch: meta.branch,
+        switched,
+        threeWay,
+        conflicts
+      })
+      if (!keep && !conflicts.length) delete session.repos[repo.repoSlug]
+      else if (moved) session.repos[repo.repoSlug] = { ...repo, repoPath: target }
     } catch (err) {
       results.push({ ...repo, ok: false, error: err.message })
     }
@@ -271,9 +334,12 @@ export function restoreSession(name, { keep = false } = {}) {
   if (!keep) session.extras = []
 
   const failed = results.filter((r) => !r.ok)
+  const conflicted = results.filter((r) => r.ok && r.conflicts.length)
   let removed = false
-  if (!keep) {
-    if (failed.length === 0) {
+  if (keep) {
+    writeSession(session)
+  } else {
+    if (Object.keys(session.repos).length === 0) {
       fs.rmSync(path.join(getSessionsDir(), name), { recursive: true, force: true })
       removed = true
     } else {
@@ -281,7 +347,7 @@ export function restoreSession(name, { keep = false } = {}) {
     }
   }
 
-  return { name, results, failed: failed.length, removed }
+  return { name, results, failed: failed.length, conflicted: conflicted.length, removed }
 }
 
 export function isParked(stashDir) {
