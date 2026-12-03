@@ -1,6 +1,7 @@
 import path from 'node:path'
 import os from 'node:os'
-import { command, summary } from 'paparam'
+import { command, flag, summary } from 'paparam'
+import { printJSON, fail } from '../lib/report.js'
 import { bold, green } from '../lib/color.js'
 import { initStorageDir } from '../lib/config.js'
 import { getRepoRoot } from '../lib/git.js'
@@ -10,6 +11,7 @@ import { capture } from '../lib/snapshot.js'
 export const cleanCmd = command(
   'clean',
   summary('Reset working directory, discarding all changes'),
+  flag('--json', 'Output result as JSON'),
   (cmd) => {
     initStorageDir(cmd)
     try {
@@ -21,13 +23,13 @@ export const cleanCmd = command(
         `${slug}-${Date.now()}`
       )
 
-      capture(slug, repoRoot, tempDir, null, { clean: true })
+      const { meta } = capture(slug, repoRoot, tempDir, null, { clean: true })
       deleteStash(tempDir)
+      if (cmd.flags.json) return printJSON({ cleaned: true, path: repoRoot, stats: meta.stats })
 
       console.log(`\n  ${green('✓')} ${bold('Working directory cleaned.')}\n`)
     } catch (err) {
-      console.error(`\n  ${bold('\x1b[31mError:\x1b[0m')} ${err.message}\n`)
-      process.exit(1)
+      fail(cmd, err)
     }
   }
 )
