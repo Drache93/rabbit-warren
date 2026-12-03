@@ -40,6 +40,7 @@ wrn diff [path]        # compare stashed files with current state
 
 # Manage
 wrn drop [name]        # delete session without restoring
+wrn drop [name] --repo <path>  # drop one repo's snapshot, keep the rest
 wrn clean              # reset working directory, no save
 wrn track [path]       # add a repo, file, or folder to current session
 wrn untrack <path>     # remove from current session
@@ -105,6 +106,29 @@ wrn import auth-refactor.wrn.tar.gz
 ```
 
 ---
+
+### Worktrees
+
+Park a worktree instead of keeping it around: stash it, remove it, and restore the work in any other checkout of the same repo later.
+
+```sh
+cd ~/dev/app-feature-x
+wrn stash feature-x
+cd ~/dev/app && git worktree remove ../app-feature-x
+
+# later, from any checkout of the repo
+wrn pop feature-x
+```
+
+Snapshots record the repo's root commit, so when the original path is gone `pop`/`apply`/`import` restore into the checkout you run them from. You can also pick one explicitly with `--into <path>`.
+
+- If the saved branch no longer exists, it is recreated from the commit the work was based on.
+- If the branch is checked out in another worktree, restore with `--stay` to apply onto the current branch instead.
+- If the code has moved on since the stash, the patch is 3-way merged. Conflicts are reported, and the snapshot is kept (a later `wrn stash` won't replace it) until you `wrn drop <name> --repo <path>` it.
+
+### Scripting
+
+`stash`, `pop`, `apply`, `import`, `list`, `status`, `session`, `show` and `drop` accept `--json`. Errors, including usage errors, are printed as `{ "error": "...", "code": "..." }` with exit code 1. Codes: `PARKED`, `DIRTY`, `NOT_A_REPO`, `SESSION_NOT_FOUND`, `SNAPSHOT_NOT_FOUND`, `CHECKOUT_GONE`, `NOT_A_CHECKOUT`, `PATH_NOT_FOUND`, `BRANCH_IN_USE`, `REPO_NOT_FOUND`, `USAGE`. `pop`/`apply` exit 1 when any repo failed to restore (each failed result carries its own `code`); conflicts are not a failure, so check `conflicted`.
 
 ## What gets stashed
 

@@ -1,12 +1,13 @@
 import { execSync, execFileSync, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
+import { wrnError } from './errors.js'
 
 export function getRepoRoot(cwd = process.cwd()) {
   try {
     return execSync('git rev-parse --show-toplevel', { cwd, encoding: 'utf8' }).trim()
   } catch {
-    throw new Error('Not inside a git repository')
+    throw wrnError('NOT_A_REPO', 'Not inside a git repository')
   }
 }
 
@@ -54,15 +55,61 @@ export function cleanWorkingDirectory(repoRoot, links, modified) {
   execSync('npm i', { cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
 }
 
+// Applies cleanly when the checkout is at the snapshot's base commit. If the
+// code has moved on (e.g. restoring into another worktree), falls back to a
+// 3-way merge. Conflicting files get conflict markers and are listed in
+// `conflicts` rather than failing, since the merge has already been written.
 export function applyPatch(patch, repoRoot) {
-  if (!patch.length) return
+  if (!patch.length) return { threeWay: false, conflicts: [] }
   const result = spawnSync('git', ['apply', '--binary'], {
     cwd: repoRoot,
     input: patch,
     encoding: 'utf8'
   })
-  if (result.status !== 0) {
-    throw new Error(`git apply failed:\n${result.stderr}`)
+  if (result.status === 0) return { threeWay: false, conflicts: [] }
+  const merged = spawnSync('git', ['apply', '--binary', '--3way'], {
+    cwd: repoRoot,
+    input: patch,
+    encoding: 'utf8'
+  })
+  const conflicts = (gitOut(['diff', '--name-only', '--diff-filter=U'], repoRoot) || '')
+    .split('\n')
+    .filter(Boolean)
+  if (merged.status === 0 || conflicts.length) return { threeWay: true, conflicts }
+  throw new Error(`git apply failed:\n${result.stderr}${merged.stderr}`)
+}
+
+function gitOut(args, cwd) {
+  const res = spawnSync('git', args, { cwd, encoding: 'utf8' })
+  return res.status === 0 ? res.stdout.trim() : null
+}
+
+// Identity shared by every clone/worktree of a repo: its root commit.
+export function rootCommit(repoRoot) {
+  const out = gitOut(['rev-list', '--max-parents=0', 'HEAD'], repoRoot)
+  return out ? out.split('\n').sort()[0] : null
+}
+
+// Every root reachable from any ref, so the answer doesn't depend on which
+// branch happens to be checked out (merged histories, orphan branches)
+export function rootCommits(repoRoot) {
+  const out = gitOut(['rev-list', '--max-parents=0', '--all'], repoRoot)
+  return out ? out.split('\n') : []
+}
+
+export function hasCommit(repoRoot, sha) {
+  return !!sha && gitOut(['cat-file', '-e', `${sha}^{commit}`], repoRoot) !== null
+}
+
+export function headCommit(repoRoot) {
+  return gitOut(['rev-parse', 'HEAD'], repoRoot)
+}
+
+export function findRepoRoot(cwd) {
+  try {
+    return getRepoRoot(cwd)
+  } catch {
+    return null
   }
 }
 
@@ -107,6 +154,31 @@ export function isWorkingDirClean(repoRoot) {
   return out.trim() === ''
 }
 
-export function checkoutBranch(branch, repoRoot) {
-  execSync(`git checkout ${branch}`, { cwd: repoRoot, encoding: 'utf8', stdio: 'pipe' })
+// Switch to the snapshot's branch. Recreates it from `base` if it no longer
+// exists (e.g. deleted along with a worktree). Detached snapshots check out
+// their base commit.
+export function checkoutBranch(branch, repoRoot, base = null) {
+  let args
+  if (branch === 'HEAD') {
+    if (!base) return
+    args = ['checkout', '--detach', base]
+  } else if (gitOut(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], repoRoot)) {
+    args = ['checkout', branch]
+  } else if (base) {
+    args = ['checkout', '-b', branch, base]
+  } else {
+    args = ['checkout', branch]
+  }
+  const res = spawnSync('git', args, { cwd: repoRoot, encoding: 'utf8' })
+  if (res.status !== 0) {
+    const msg = res.stderr.trim()
+    if (/already (checked out|used by worktree)/.test(msg)) {
+      throw wrnError(
+        'BRANCH_IN_USE',
+        `Branch "${branch}" is checked out in another worktree. ` +
+          'Restore with --stay to apply onto the current branch instead.'
+      )
+    }
+    throw new Error(`git checkout failed: ${msg}`)
+  }
 }

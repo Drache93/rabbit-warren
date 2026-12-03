@@ -12,6 +12,7 @@ async function runTests() {
   await import('./snapshot.js')
   await import('./export-import.js')
   await import('./safety.js')
+  await import('./worktrees.js')
 
   test.resume()
 }

@@ -1,5 +1,6 @@
 import { command, arg, summary } from 'paparam'
-import { recapture, restore } from '../lib/snapshot.js'
+import { recapture, restoreSession } from '../lib/snapshot.js'
+import { printRestoreResults } from '../lib/report.js'
 import { bold, cyan, yellow, gray, green, red } from '../lib/color.js'
 import { initStorageDir } from '../lib/config.js'
 import {
@@ -50,18 +51,9 @@ export const swapCmd = command(
 
       console.log()
 
-      // Apply target session (keep its snapshot data intact)
-      for (const { repoSlug, repoPath } of Object.values(targetSession.repos)) {
-        const stashDir = getSessionStashDir(target, repoSlug)
-        try {
-          const { meta, switched } = restore(null, repoPath, stashDir, { keep: true })
-          console.log(
-            `    ${gray('restored')} ${cyan(repoSlug)}  ${yellow(meta.branch)}${switched ? gray(' (switched)') : ''}`
-          )
-        } catch (err) {
-          console.log(`    ${red('!')} ${gray(err.message)}`)
-        }
-      }
+      // Apply target session (keep its snapshot data intact). Goes through
+      // restoreSession so removed worktrees resolve to another checkout.
+      printRestoreResults(restoreSession(target, { keep: true }).results)
 
       setActiveSession(target)
 

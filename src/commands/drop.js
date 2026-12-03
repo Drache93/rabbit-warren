@@ -1,40 +1,63 @@
-import { command, arg, summary } from 'paparam'
+import fs from 'node:fs'
+import path from 'node:path'
+import { command, arg, flag, summary } from 'paparam'
 import { bold, gray, red } from '../lib/color.js'
 import { initStorageDir } from '../lib/config.js'
 import {
   activeSession,
   clearActiveSession,
   readSession,
+  writeSession,
   deleteSession,
-  mostRecentSession
+  mostRecentSession,
+  getSessionStashDir
 } from '../lib/sessions.js'
+import { deleteStash } from '../lib/storage.js'
+import { wrnError } from '../lib/errors.js'
+import { printJSON, fail } from '../lib/report.js'
 
 export const dropCmd = command(
   'drop',
   summary('Delete a session without restoring (defaults to current session)'),
   arg('[name]', 'Session name (default: current session)'),
+  flag('--repo <path>', 'Only drop the snapshot of this repo (path or slug), keep the rest'),
+  flag('--json', 'Output result as JSON'),
   (cmd) => {
     initStorageDir(cmd)
     try {
       const name = cmd.args.name || activeSession() || mostRecentSession()?.name
+      if (!name) throw wrnError('SESSION_NOT_FOUND', 'No sessions found.')
+      const session = readSession(name)
+      if (!session) throw wrnError('SESSION_NOT_FOUND', `Session "${name}" not found`)
 
-      if (!name) {
-        console.log(`\n  ${gray('No sessions found.')}\n`)
-        return
+      let dropped
+      if (cmd.flags.repo) {
+        const want = cmd.flags.repo
+        const abs = fs.existsSync(want) ? fs.realpathSync(want) : path.resolve(want)
+        const repo = Object.values(session.repos).find(
+          (r) => r.repoSlug === want || r.repoPath === abs || r.repoPath === path.resolve(want)
+        )
+        if (!repo) throw wrnError('REPO_NOT_FOUND', `${want} is not in session "${name}"`)
+        deleteStash(getSessionStashDir(name, repo.repoSlug))
+        delete session.repos[repo.repoSlug]
+        dropped = [repo.repoSlug]
+        if (Object.keys(session.repos).length || (session.extras || []).length) {
+          writeSession(session)
+        } else {
+          deleteSession(name)
+          if (activeSession() === name) clearActiveSession()
+        }
+      } else {
+        dropped = Object.keys(session.repos)
+        if (activeSession() === name) clearActiveSession()
+        deleteSession(name)
       }
 
-      if (!readSession(name)) {
-        console.log(`\n  ${gray('Session')} ${bold(name)} ${gray('not found.')}\n`)
-        return
-      }
-
-      if (activeSession() === name) clearActiveSession()
-      deleteSession(name)
-
-      console.log(`\n  ${red('x')} ${bold('Dropped session')} ${gray(name)}\n`)
+      if (cmd.flags.json) return printJSON({ session: name, dropped })
+      const what = cmd.flags.repo ? `${dropped[0]} from session` : 'session'
+      console.log(`\n  ${red('x')} ${bold('Dropped')} ${what} ${gray(name)}\n`)
     } catch (err) {
-      console.error(`\n  ${bold('\x1b[31mError:\x1b[0m')} ${err.message}\n`)
-      process.exit(1)
+      fail(cmd, err)
     }
   }
 )

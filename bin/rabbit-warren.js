@@ -41,4 +41,15 @@ const main = command(
   () => console.log(main.help())
 )
 
-main.parse(process.argv.slice(2))
+const argv = process.argv.slice(2)
+try {
+  main.parse(argv)
+} catch (err) {
+  // Usage errors (unknown flag, missing value): keep --json output parseable
+  if (argv.includes('--json')) {
+    console.log(JSON.stringify({ error: err.message, code: 'USAGE' }, null, 2))
+  } else {
+    console.error(`\n  Error: ${err.message}\n`)
+  }
+  process.exit(1)
+}
