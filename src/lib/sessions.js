@@ -132,6 +132,7 @@ export function restoreExtras(sessionName, { keep = false } = {}) {
   const extrasDir = getExtrasDir(sessionName)
   if (!fs.existsSync(extrasDir)) return
   const entries = fs.readdirSync(extrasDir, { withFileTypes: true }).filter((e) => e.isDirectory())
+  // Copy everything before deleting anything, so a failure part-way loses nothing
   for (const entry of entries) {
     const extraDir = path.join(extrasDir, entry.name)
     const meta = JSON.parse(fs.readFileSync(path.join(extraDir, 'meta.json'), 'utf8'))
@@ -142,6 +143,18 @@ export function restoreExtras(sessionName, { keep = false } = {}) {
       fs.mkdirSync(path.dirname(meta.originalPath), { recursive: true })
       fs.copyFileSync(path.join(extraDir, 'data'), meta.originalPath)
     }
-    if (!keep) fs.rmSync(extraDir, { recursive: true, force: true })
   }
+  if (keep) return
+  for (const entry of entries) {
+    fs.rmSync(path.join(extrasDir, entry.name), { recursive: true, force: true })
+  }
+}
+
+// The slug a checkout is registered under in a session. After `apply --into`
+// a snapshot can live under another checkout's slug; stashing again must
+// update that entry, not add a second one that pop would restore stale.
+export function repoSlugFor(sessionName, repoRoot, makeSlug) {
+  const session = readSession(sessionName)
+  const found = session && Object.values(session.repos).find((r) => r.repoPath === repoRoot)
+  return found ? found.repoSlug : makeSlug(repoRoot)
 }

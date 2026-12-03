@@ -2,6 +2,8 @@ import { command, arg, flag, summary } from 'paparam'
 import { inspect } from '../lib/snapshot.js'
 import { bold, cyan, green, yellow, red, gray, dim } from '../lib/color.js'
 import { initStorageDir } from '../lib/config.js'
+import { wrnError } from '../lib/errors.js'
+import { fail, wantsJSON } from '../lib/report.js'
 import { mostRecentSession, readSession, getSessionStashDir } from '../lib/sessions.js'
 
 export const showCmd = command(
@@ -13,19 +15,13 @@ export const showCmd = command(
     initStorageDir(cmd)
     try {
       const name = cmd.args.name || mostRecentSession()?.name
-      if (!name) {
-        console.log(`\n  ${gray('No sessions found.')}\n`)
-        return
-      }
+      if (!name) throw wrnError('SESSION_NOT_FOUND', 'No sessions found.')
 
       if (/[/\\]/.test(name)) throw new Error('Name cannot contain path separators.')
       if (/[<>:"|?*\x00-\x1f]/.test(name)) throw new Error('Name contains invalid characters.')
 
       const session = readSession(name)
-      if (!session) {
-        console.log(`\n  ${gray('Session')} ${bold(name)} ${gray('not found.')}\n`)
-        return
-      }
+      if (!session) throw wrnError('SESSION_NOT_FOUND', `Session "${name}" not found`)
 
       const repoEntries = Object.entries(session.repos)
       const repoDetails = repoEntries.map(([repoSlug, { repoPath }]) => {
@@ -53,7 +49,7 @@ export const showCmd = command(
         extras: session.extras || []
       }
 
-      if (cmd.flags.json !== undefined) {
+      if (wantsJSON(cmd)) {
         const field = typeof cmd.flags.json === 'string' ? cmd.flags.json : null
         const out = field ? fullOutput[field] : fullOutput
         console.log(JSON.stringify(out, null, 2))
@@ -83,8 +79,7 @@ export const showCmd = command(
       console.log(`  ${dim('t=tracked  u=untracked  l=symlinks  m=modified')}`)
       console.log()
     } catch (err) {
-      console.error(`\n  ${bold('\x1b[31mError:\x1b[0m')} ${err.message}\n`)
-      process.exit(1)
+      fail(cmd, err)
     }
   }
 )

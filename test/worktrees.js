@@ -9,7 +9,9 @@ process.env.WRN_HOME = tmpHome
 
 const { recapture, restoreSession } = await import('../src/lib/snapshot.js')
 const { makeRepoSlug } = await import('../src/lib/storage.js')
-const { registerRepo, getSessionStashDir, readSession } = await import('../src/lib/sessions.js')
+const { registerRepo, getSessionStashDir, readSession, repoSlugFor } =
+  await import('../src/lib/sessions.js')
+const sessionsRepoSlug = (session, dir) => repoSlugFor(session, dir, makeRepoSlug)
 
 const BIN = path.resolve('bin/rabbit-warren.js')
 let base
@@ -84,7 +86,7 @@ test('branch checked out in another worktree: clear error, --stay applies here',
 })
 
 test('--into a checkout of a different repo is refused', (t) => {
-  const other = path.join(base, 'other')
+  const other = path.join(base, 'unrelated')
   fs.mkdirSync(other)
   sh('git init -b main && git config user.email t@t && git config user.name t', other)
   fs.writeFileSync(path.join(other, 'x'), 'x')
@@ -125,7 +127,68 @@ test('3-way conflicts are reported and the snapshot is kept', (t) => {
   t.alike(res.results[0].conflicts, ['app.js'])
   t.is(res.removed, false, 'session kept')
   t.ok(fs.readFileSync(path.join(main, 'app.js'), 'utf8').includes('<<<<<<<'))
+
+  // The half-merged tree must not replace the only clean copy
   sh('git reset --hard -q HEAD', main)
+  fs.writeFileSync(path.join(main, 'app.js'), 'something else\n')
+  t.exception(() => stashIn(main, 'clash'), /parked changes/)
+  sh('git reset --hard -q HEAD', main)
+  const again = restoreSession('clash', { stay: true })
+  t.ok(again.results[0].conflicts.length, 'original snapshot still there')
+  sh('git reset --hard -q HEAD', main)
+})
+
+test('apply into another checkout, stash again: pop restores the latest work', (t) => {
+  const wt = addWorktree('wt-a', 'feat/a')
+  fs.writeFileSync(path.join(wt, 'app.js'), 'v1\n')
+  stashIn(wt, 'moved')
+  sh(`git worktree remove ${wt}`, main)
+
+  const wtB = addWorktree('wt-b', 'feat/b')
+  restoreSession('moved', { keep: true, into: wtB, stay: true })
+  t.is(fs.readFileSync(path.join(wtB, 'app.js'), 'utf8'), 'v1\n')
+
+  fs.writeFileSync(path.join(wtB, 'app.js'), 'v2\n')
+  const slug = sessionsRepoSlug('moved', wtB)
+  recapture(slug, wtB, getSessionStashDir('moved', slug), 'moved', { clean: true })
+  t.is(Object.keys(readSession('moved').repos).length, 1, 'one entry, not two')
+
+  const res = restoreSession('moved', { stay: true, cwd: wtB })
+  t.is(res.failed, 0, res.results[0]?.error)
+  t.is(fs.readFileSync(path.join(wtB, 'app.js'), 'utf8'), 'v2\n')
+  sh(`git worktree remove --force ${wtB}`, main)
+})
+
+test('checkouts are recognised regardless of branch, merged histories and shallow clones', (t) => {
+  // An unrelated history merged into main: main now has two roots
+  const other = path.join(base, 'history2')
+  fs.mkdirSync(other)
+  sh('git init -b main && git config user.email t@t && git config user.name t', other)
+  fs.writeFileSync(path.join(other, 'other.txt'), 'x\n')
+  sh('git add . && git commit -m other', other)
+  const before = sh('git rev-parse HEAD', main)
+  sh(
+    `git fetch -q ${other} main && git merge -q --allow-unrelated-histories -m merge FETCH_HEAD`,
+    main
+  )
+
+  // A worktree on a branch from before the merge (only the original root)
+  const wt = path.join(base, 'wt-old')
+  sh(`git worktree add -b old ${wt} ${before}`, main)
+  fs.writeFileSync(path.join(main, 'app.js'), 'after merge\n')
+  stashIn(main, 'roots')
+  const res = restoreSession('roots', { keep: true, into: wt, stay: true })
+  t.is(res.failed, 0, res.results[0]?.error)
+  sh(`git worktree remove --force ${wt}`, main)
+
+  // A shallow clone holding the base commit
+  const shallow = path.join(base, 'shallow')
+  sh(`git clone -q --depth 1 file://${main} ${shallow}`, base)
+  const res2 = restoreSession('roots', { keep: true, into: shallow, stay: true })
+  t.is(res2.failed, 0, res2.results[0]?.error)
+  t.is(fs.readFileSync(path.join(shallow, 'app.js'), 'utf8'), 'after merge\n')
+  restoreSession('roots', { cwd: main })
+  sh('git checkout -- .', main)
 })
 
 test('CLI --json output', (t) => {
@@ -151,13 +214,24 @@ test('CLI --json output', (t) => {
 
   const again = wrn(['stash', 'j', '--json'])
   t.is(again.code, 1)
-  t.ok(/parked changes/.test(again.out.error))
+  t.is(again.out.code, 'PARKED')
+
+  t.is(wrn(['show', 'j', '--json']).out.name, 'j', 'show --json without a field')
+  t.is(wrn(['show', 'nope', '--json']).out.code, 'SESSION_NOT_FOUND')
+  t.is(wrn(['stash', '--json', '--bogus']).out.code, 'USAGE')
 
   const popped = wrn(['pop', 'j', '--json'])
   t.is(popped.code, 0)
   t.is(popped.out.removed, true)
   t.is(fs.readFileSync(path.join(main, 'app.js'), 'utf8'), 'json\n')
   sh('git checkout -- .', main)
+
+  fs.writeFileSync(path.join(main, 'app.js'), 'drop me\n')
+  wrn(['stash', 'd', '--json'])
+  const dropped = wrn(['drop', 'd', '--repo', main, '--json'])
+  t.is(dropped.code, 0)
+  t.is(dropped.out.dropped.length, 1)
+  t.absent(readSession('d'), 'empty session removed')
 })
 
 hook(() => {

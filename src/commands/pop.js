@@ -24,11 +24,16 @@ export const popCmd = command(
 
       const res = restoreSession(name, { into: cmd.flags.into, stay: !!cmd.flags.stay })
       if (res.removed && activeSession() === name) clearActiveSession()
-      if (!res.removed) process.exitCode = 1
+      // Conflicts are reported (in JSON: `conflicted`) but are not a failure:
+      // the work was restored and the snapshot is kept
+      if (res.failed) process.exitCode = 1
       if (cmd.flags.json) return printJSON(res)
 
       console.log(`\n  ${green('↑')} ${bold('Restored session')} ${cyan(name)}\n`)
       printRestoreResults(res.results)
+      if (res.extrasError) {
+        console.log(`\n  ${yellow('!')} Extra files could not be restored: ${res.extrasError}`)
+      }
       if (res.failed) {
         console.log(
           `\n  ${yellow('!')} ${res.failed} repo(s) could not be restored and are still saved in ${cyan(name)}.`
@@ -37,11 +42,12 @@ export const popCmd = command(
       }
       if (res.conflicted) {
         console.log(
-          `\n  ${yellow('!')} Resolve the conflicts above. The original snapshot is kept in ${cyan(name)}:`
+          `\n  ${yellow('!')} Resolve the conflicts above. The original snapshot is kept in ${cyan(name)}.`
         )
-        console.log(
-          `    ${gray('run')} wrn drop ${name} ${gray('once you are happy with the result')}`
-        )
+        console.log(`    ${gray('Once you are happy with the result, drop it:')}`)
+        for (const r of res.results.filter((r) => r.ok && r.conflicts.length)) {
+          console.log(`    wrn drop ${name} --repo ${r.path}`)
+        }
       }
       console.log()
     } catch (err) {

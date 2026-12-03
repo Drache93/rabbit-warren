@@ -17,14 +17,21 @@ export function printRestoreResults(results) {
   }
 }
 
+// paparam drops an optional-value flag given without a value (`show --json`),
+// so fall back to the raw argv
+export function wantsJSON(cmd) {
+  const v = cmd.flags.json
+  return (v !== undefined && v !== false) || process.argv.includes('--json')
+}
+
 export function printJSON(value) {
   console.log(JSON.stringify(value, null, 2))
 }
 
 // Report an error in the command's output mode and exit 1
 export function fail(cmd, err) {
-  if (cmd.flags.json !== undefined && cmd.flags.json !== false) {
-    printJSON({ error: err.message })
+  if (wantsJSON(cmd)) {
+    printJSON({ error: err.message, code: err.code || 'ERROR' })
   } else {
     console.error(`\n  ${bold('\x1b[31mError:\x1b[0m')} ${err.message}\n`)
   }

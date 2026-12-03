@@ -14,6 +14,8 @@ import {
   isWorkingDirClean,
   checkoutBranch,
   rootCommit,
+  rootCommits,
+  hasCommit,
   headCommit,
   findRepoRoot
 } from './git.js'
@@ -36,6 +38,7 @@ import {
   restoreExtras
 } from './sessions.js'
 import { captureVersions } from './lockfile.js'
+import { wrnError } from './errors.js'
 
 function findLockfile(repoRoot) {
   for (const name of ['package-lock.json', 'yarn.lock', 'pnpm-lock.yaml']) {
@@ -210,13 +213,13 @@ export function restore(
   const nodeModulesPath = path.join(repoRoot, 'node_modules')
 
   if (!stashDir) throw new Error('stashDir is required')
-  if (!fs.existsSync(stashDir)) throw new Error('Snapshot not found')
+  if (!fs.existsSync(stashDir)) throw wrnError('SNAPSHOT_NOT_FOUND', 'Snapshot not found')
 
   const meta = readMeta(stashDir)
   const dir = stashDir
 
   if (!isWorkingDirClean(repoRoot)) {
-    throw new Error('Working directory is not clean. Run `wrn stash` or `git stash` first.')
+    throw wrnError('DIRTY', 'Working directory is not clean. Run `wrn stash` or `git stash` first.')
   }
 
   const currentBranchName = currentBranch(repoRoot)
@@ -248,8 +251,10 @@ export function restore(
     }
   }
 
-  // With conflicts the snapshot is the only clean copy of the work, so keep it
-  if (keep || conflicts.length) {
+  if (conflicts.length) {
+    // The working dir holds a half-merged version: the snapshot is the only clean
+    // copy of the work, so it stays parked and a later stash can't replace it.
+  } else if (keep) {
     // The working dir now holds this state again, so recapturing over it is safe
     meta.parked = false
     fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify(meta, null, 2))
@@ -257,7 +262,33 @@ export function restore(
     deleteStash(dir)
   }
 
-  return { name: meta.name, meta, switched, threeWay, conflicts, path: repoRoot }
+  return {
+    name: meta.name,
+    meta,
+    switched,
+    threeWay,
+    conflicts,
+    path: repoRoot,
+    // Where the work landed (differs from meta.branch with --stay)
+    branch: currentBranch(repoRoot)
+  }
+}
+
+// Is `root` a checkout of the repo this snapshot came from? Its base commit
+// being present is the strongest evidence; otherwise compare root commits
+// across all refs (shallow clones may lack the base but share the boundary).
+function sameRepo(root, meta) {
+  if (!meta.base && !meta.rootCommit) return root === meta.repoPath
+  if (hasCommit(root, meta.base)) return true
+  return !!meta.rootCommit && rootCommits(root).includes(meta.rootCommit)
+}
+
+function intoRoot(into) {
+  const abs = path.resolve(into)
+  if (!fs.existsSync(abs)) throw wrnError('PATH_NOT_FOUND', `${into} does not exist`)
+  const root = findRepoRoot(abs)
+  if (!root) throw wrnError('NOT_A_REPO', `${into} is not inside a git repository`)
+  return root
 }
 
 // Where to restore a repo: its original checkout if that still is one, else
@@ -265,18 +296,16 @@ export function restore(
 // session stashed in a since-removed worktree come back in any other worktree.
 export function resolveTarget(repo, stashDir, { into = null, cwd = process.cwd() } = {}) {
   const meta = readMeta(stashDir)
-  const same = (root) =>
-    meta.rootCommit ? rootCommit(root) === meta.rootCommit : root === meta.repoPath
-
   if (into) {
-    const root = findRepoRoot(path.resolve(into))
-    if (root && same(root)) return root
+    const root = intoRoot(into)
+    if (sameRepo(root, meta)) return root
   }
   for (const candidate of [repo.repoPath, cwd]) {
     const root = fs.existsSync(candidate) ? findRepoRoot(candidate) : null
-    if (root && same(root)) return root
+    if (root && sameRepo(root, meta)) return root
   }
-  throw new Error(
+  throw wrnError(
+    'CHECKOUT_GONE',
     `Original checkout ${repo.repoPath} is gone. ` +
       'Run from another checkout of this repo, or pass --into <path>.'
   )
@@ -287,20 +316,20 @@ export function resolveTarget(repo, stashDir, { into = null, cwd = process.cwd()
 // removed when nothing is left in it. Failed repos stay parked and retryable.
 export function restoreSession(name, { keep = false, into = null, stay = false, cwd } = {}) {
   const session = readSession(name)
-  if (!session) throw new Error(`Session "${name}" not found`)
+  if (!session) throw wrnError('SESSION_NOT_FOUND', `Session "${name}" not found`)
 
   if (into) {
-    const root = findRepoRoot(path.resolve(into))
-    const id = root && rootCommit(root)
+    const root = intoRoot(into)
     const matches = Object.values(session.repos).some((repo) => {
       try {
-        const meta = readMeta(getSessionStashDir(name, repo.repoSlug))
-        return meta.rootCommit ? meta.rootCommit === id : meta.repoPath === root
+        return sameRepo(root, readMeta(getSessionStashDir(name, repo.repoSlug)))
       } catch {
         return false
       }
     })
-    if (!matches) throw new Error(`${into} is not a checkout of any repo in session "${name}"`)
+    if (!matches) {
+      throw wrnError('NOT_A_CHECKOUT', `${into} is not a checkout of any repo in session "${name}"`)
+    }
   }
 
   const results = []
@@ -308,7 +337,7 @@ export function restoreSession(name, { keep = false, into = null, stay = false, 
     const stashDir = getSessionStashDir(name, repo.repoSlug)
     try {
       const target = resolveTarget(repo, stashDir, { into, cwd })
-      const { meta, switched, threeWay, conflicts } = restore(null, target, stashDir, {
+      const { branch, switched, threeWay, conflicts } = restore(null, target, stashDir, {
         keep,
         stay
       })
@@ -318,7 +347,7 @@ export function restoreSession(name, { keep = false, into = null, stay = false, 
         ok: true,
         path: target,
         moved,
-        branch: meta.branch,
+        branch,
         switched,
         threeWay,
         conflicts
@@ -326,28 +355,37 @@ export function restoreSession(name, { keep = false, into = null, stay = false, 
       if (!keep && !conflicts.length) delete session.repos[repo.repoSlug]
       else if (moved) session.repos[repo.repoSlug] = { ...repo, repoPath: target }
     } catch (err) {
-      results.push({ ...repo, ok: false, error: err.message })
+      results.push({ ...repo, ok: false, error: err.message, code: err.code || 'ERROR' })
     }
   }
 
-  restoreExtras(name, { keep })
-  if (!keep) session.extras = []
+  // Extra files: on failure keep them in the session so the pop can be retried
+  let extrasError = null
+  try {
+    restoreExtras(name, { keep })
+    if (!keep) session.extras = []
+  } catch (err) {
+    extrasError = err.message
+  }
 
   const failed = results.filter((r) => !r.ok)
   const conflicted = results.filter((r) => r.ok && r.conflicts.length)
   let removed = false
-  if (keep) {
-    writeSession(session)
+  if (!keep && Object.keys(session.repos).length === 0 && !extrasError) {
+    fs.rmSync(path.join(getSessionsDir(), name), { recursive: true, force: true })
+    removed = true
   } else {
-    if (Object.keys(session.repos).length === 0) {
-      fs.rmSync(path.join(getSessionsDir(), name), { recursive: true, force: true })
-      removed = true
-    } else {
-      writeSession(session)
-    }
+    writeSession(session)
   }
 
-  return { name, results, failed: failed.length, conflicted: conflicted.length, removed }
+  return {
+    name,
+    results,
+    failed: failed.length + (extrasError ? 1 : 0),
+    conflicted: conflicted.length,
+    removed,
+    ...(extrasError && { extrasError })
+  }
 }
 
 export function isParked(stashDir) {
@@ -371,9 +409,11 @@ export function recapture(
   { clean, deep, force = false, onSaved = null } = {}
 ) {
   if (isParked(stashDir) && !force) {
-    throw new Error(
+    throw wrnError(
+      'PARKED',
       `Session "${session}" already holds parked changes for this repo that are not in the ` +
-        'working directory. Restore them first (wrn pop / wrn apply), or pass --force to discard them.'
+        'working directory (stashed and not restored, or restored with conflicts). Restore them ' +
+        'first (wrn pop / wrn apply), drop them (wrn drop --repo), or pass --force to discard them.'
     )
   }
   removeLeftovers(stashDir)

@@ -1,12 +1,13 @@
 import { execSync, execFileSync, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
+import { wrnError } from './errors.js'
 
 export function getRepoRoot(cwd = process.cwd()) {
   try {
     return execSync('git rev-parse --show-toplevel', { cwd, encoding: 'utf8' }).trim()
   } catch {
-    throw new Error('Not inside a git repository')
+    throw wrnError('NOT_A_REPO', 'Not inside a git repository')
   }
 }
 
@@ -89,6 +90,17 @@ export function rootCommit(repoRoot) {
   return out ? out.split('\n').sort()[0] : null
 }
 
+// Every root reachable from any ref, so the answer doesn't depend on which
+// branch happens to be checked out (merged histories, orphan branches)
+export function rootCommits(repoRoot) {
+  const out = gitOut(['rev-list', '--max-parents=0', '--all'], repoRoot)
+  return out ? out.split('\n') : []
+}
+
+export function hasCommit(repoRoot, sha) {
+  return !!sha && gitOut(['cat-file', '-e', `${sha}^{commit}`], repoRoot) !== null
+}
+
 export function headCommit(repoRoot) {
   return gitOut(['rev-parse', 'HEAD'], repoRoot)
 }
@@ -161,7 +173,8 @@ export function checkoutBranch(branch, repoRoot, base = null) {
   if (res.status !== 0) {
     const msg = res.stderr.trim()
     if (/already (checked out|used by worktree)/.test(msg)) {
-      throw new Error(
+      throw wrnError(
+        'BRANCH_IN_USE',
         `Branch "${branch}" is checked out in another worktree. ` +
           'Restore with --stay to apply onto the current branch instead.'
       )

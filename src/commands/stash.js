@@ -5,7 +5,8 @@ import {
   activeSession,
   setActiveSession,
   getSessionStashDir,
-  registerRepo
+  registerRepo,
+  repoSlugFor
 } from '../lib/sessions.js'
 import { makeRepoSlug } from '../lib/storage.js'
 import { getRepoRoot } from '../lib/git.js'
@@ -24,7 +25,7 @@ export const stashCmd = command(
     try {
       const name = cmd.args.name || activeSession() || 'default'
       const repoRoot = getRepoRoot()
-      const slug = makeRepoSlug(repoRoot)
+      const slug = repoSlugFor(name, repoRoot, makeRepoSlug)
       const stashDir = getSessionStashDir(name, slug)
 
       const { meta } = recapture(slug, repoRoot, stashDir, name, {
