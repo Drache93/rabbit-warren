@@ -2,17 +2,41 @@ import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import { createHash } from 'node:crypto'
+import { atomicCopy, atomicCopyTree } from './fsutil.js'
+import { wrnError } from './errors.js'
 
 export function getSessionsDir() {
   return path.join(process.env.WRN_HOME || path.join(os.homedir(), '.rabbit-warren'), 'sessions')
 }
 
+// Session names become directory names next to the `current` file
+export function validateSessionName(name) {
+  if (
+    typeof name !== 'string' ||
+    !name ||
+    name === 'current' ||
+    name.startsWith('.') ||
+    /[/\\<>:"|?*\x00-\x1f]/.test(name)
+  ) {
+    throw wrnError(
+      'INVALID_SESSION_NAME',
+      `Invalid session name ${JSON.stringify(name)}: use letters, digits, - _ or . ` +
+        '(not starting with a dot, no path separators, and not "current")'
+    )
+  }
+  return name
+}
+
+function sessionDir(name) {
+  return path.join(getSessionsDir(), validateSessionName(name))
+}
+
 export function getSessionStashDir(sessionName, repoSlug) {
-  return path.join(getSessionsDir(), sessionName, repoSlug)
+  return path.join(sessionDir(sessionName), repoSlug)
 }
 
 export function getExtrasDir(sessionName) {
-  return path.join(getSessionsDir(), sessionName, '__extras__')
+  return path.join(sessionDir(sessionName), '__extras__')
 }
 
 export function activeSession() {
@@ -22,6 +46,7 @@ export function activeSession() {
 }
 
 export function setActiveSession(name) {
+  validateSessionName(name)
   const sessionsDir = getSessionsDir()
   fs.mkdirSync(sessionsDir, { recursive: true })
   const session = readSession(name) || { name, timestamp: null, repos: {}, extras: [] }
@@ -36,13 +61,13 @@ export function clearActiveSession() {
 }
 
 export function readSession(name) {
-  const file = path.join(getSessionsDir(), name, 'session.json')
+  const file = path.join(sessionDir(name), 'session.json')
   if (!fs.existsSync(file)) return null
   return JSON.parse(fs.readFileSync(file, 'utf8'))
 }
 
 export function writeSession(session) {
-  const dir = path.join(getSessionsDir(), session.name)
+  const dir = sessionDir(session.name)
   fs.mkdirSync(dir, { recursive: true })
   fs.writeFileSync(path.join(dir, 'session.json'), JSON.stringify(session, null, 2))
 }
@@ -66,7 +91,7 @@ export function listSessions() {
   if (!fs.existsSync(sessionsDir)) return []
   return fs
     .readdirSync(sessionsDir, { withFileTypes: true })
-    .filter((e) => e.isDirectory())
+    .filter((e) => e.isDirectory() && !e.name.startsWith('.') && e.name !== 'current')
     .map((e) => {
       try {
         return readSession(e.name)
@@ -83,7 +108,7 @@ export function mostRecentSession() {
 }
 
 export function deleteSession(name) {
-  const dir = path.join(getSessionsDir(), name)
+  const dir = sessionDir(name)
   fs.rmSync(dir, { recursive: true, force: true })
 }
 
@@ -115,34 +140,54 @@ export function captureExtra(sessionName, absPath) {
   const isDir = stat.isDirectory()
   const hash = createHash('sha1').update(absPath).digest('hex').slice(0, 8)
   const extraDir = path.join(getExtrasDir(sessionName), hash)
-  fs.rmSync(extraDir, { recursive: true, force: true })
-  fs.mkdirSync(extraDir, { recursive: true })
-  fs.writeFileSync(
-    path.join(extraDir, 'meta.json'),
-    JSON.stringify({ originalPath: absPath, isDir })
-  )
-  if (isDir) {
-    fs.cpSync(absPath, path.join(extraDir, 'data'), { recursive: true })
-  } else {
-    fs.copyFileSync(absPath, path.join(extraDir, 'data'))
+  // Written beside the previous copy and swapped in: a failed copy keeps it
+  const tmp = `${extraDir}.new-${process.pid}`
+  fs.rmSync(tmp, { recursive: true, force: true })
+  try {
+    fs.mkdirSync(tmp, { recursive: true })
+    fs.writeFileSync(path.join(tmp, 'meta.json'), JSON.stringify({ originalPath: absPath, isDir }))
+    if (isDir) {
+      fs.cpSync(absPath, path.join(tmp, 'data'), { recursive: true, verbatimSymlinks: true })
+    } else {
+      fs.copyFileSync(absPath, path.join(tmp, 'data'))
+    }
+  } catch (err) {
+    fs.rmSync(tmp, { recursive: true, force: true })
+    throw err
   }
+  fs.rmSync(extraDir, { recursive: true, force: true })
+  fs.renameSync(tmp, extraDir)
+}
+
+// Re-copy every extra from disk, so a stash/swap/export holds its current
+// content and not whatever it was when first tracked. Returns errors (a
+// missing extra is skipped: its last copy stays).
+export function captureExtras(sessionName) {
+  const session = readSession(sessionName)
+  const errors = []
+  for (const { originalPath } of (session && session.extras) || []) {
+    if (!fs.existsSync(originalPath)) continue
+    try {
+      captureExtra(sessionName, originalPath)
+    } catch (err) {
+      errors.push(`${originalPath}: ${err.message}`)
+    }
+  }
+  return errors
 }
 
 export function restoreExtras(sessionName, { keep = false } = {}) {
   const extrasDir = getExtrasDir(sessionName)
   if (!fs.existsSync(extrasDir)) return
-  const entries = fs.readdirSync(extrasDir, { withFileTypes: true }).filter((e) => e.isDirectory())
+  const entries = fs
+    .readdirSync(extrasDir, { withFileTypes: true })
+    .filter((e) => e.isDirectory() && !e.name.includes('.new-'))
   // Copy everything before deleting anything, so a failure part-way loses nothing
   for (const entry of entries) {
     const extraDir = path.join(extrasDir, entry.name)
     const meta = JSON.parse(fs.readFileSync(path.join(extraDir, 'meta.json'), 'utf8'))
-    if (meta.isDir) {
-      fs.mkdirSync(meta.originalPath, { recursive: true })
-      fs.cpSync(path.join(extraDir, 'data'), meta.originalPath, { recursive: true })
-    } else {
-      fs.mkdirSync(path.dirname(meta.originalPath), { recursive: true })
-      fs.copyFileSync(path.join(extraDir, 'data'), meta.originalPath)
-    }
+    if (meta.isDir) atomicCopyTree(path.join(extraDir, 'data'), meta.originalPath)
+    else atomicCopy(path.join(extraDir, 'data'), meta.originalPath)
   }
   if (keep) return
   for (const entry of entries) {

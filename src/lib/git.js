@@ -2,6 +2,7 @@ import { execSync, execFileSync, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { wrnError } from './errors.js'
+import { getConfig } from './config.js'
 
 export function getRepoRoot(cwd = process.cwd()) {
   try {
@@ -38,6 +39,7 @@ export function capturePatch(repoRoot) {
 
 // -z: names come back verbatim, not quoted (non-ASCII, spaces, quotes)
 export function captureUntracked(repoRoot) {
+  if (getConfig().untracked === false) return []
   const out = execFileSync('git', ['ls-files', '-z', '--others', '--exclude-standard'], {
     cwd: repoRoot,
     encoding: 'utf8',
@@ -49,10 +51,36 @@ export function captureUntracked(repoRoot) {
 export function cleanWorkingDirectory(repoRoot, links, modified) {
   if (!repoRoot) throw new Error('No root directory specified')
   execSync('git reset --hard HEAD', { cwd: repoRoot, encoding: 'utf8' })
-  execSync('git clean -fd', { cwd: repoRoot, encoding: 'utf8' })
+  // With `untracked: false` untracked files weren't stashed, so they stay
+  if (getConfig().untracked !== false) {
+    execSync('git clean -fd', { cwd: repoRoot, encoding: 'utf8' })
+  }
   if (!modified.length) return
   fs.rmSync(path.join(repoRoot, 'node_modules'), { recursive: true, force: true })
-  execSync('npm i', { cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+  execSync(installCommand(repoRoot), {
+    cwd: repoRoot,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe']
+  })
+}
+
+// The package manager this repo uses, from its lockfile (or the config)
+export function installCommand(repoRoot) {
+  const configured = getConfig().installCommand
+  if (configured) return configured
+  if (fs.existsSync(path.join(repoRoot, 'pnpm-lock.yaml'))) return 'pnpm install'
+  if (fs.existsSync(path.join(repoRoot, 'yarn.lock'))) return 'yarn install'
+  if (
+    fs.existsSync(path.join(repoRoot, 'bun.lockb')) ||
+    fs.existsSync(path.join(repoRoot, 'bun.lock'))
+  ) {
+    return 'bun install'
+  }
+  // Without a package-lock.json, don't let the reinstall create one: it would
+  // be a new untracked file, and the restore would refuse the dirty checkout
+  return fs.existsSync(path.join(repoRoot, 'package-lock.json'))
+    ? 'npm install'
+    : 'npm install --no-package-lock'
 }
 
 // Applies cleanly when the checkout is at the snapshot's base commit. If the
@@ -150,7 +178,8 @@ export function countChangedFiles(patch) {
 }
 
 export function isWorkingDirClean(repoRoot) {
-  const out = execSync('git status --porcelain', { cwd: repoRoot, encoding: 'utf8' })
+  const args = getConfig().untracked === false ? ' --untracked-files=no' : ''
+  const out = execSync('git status --porcelain' + args, { cwd: repoRoot, encoding: 'utf8' })
   return out.trim() === ''
 }
 

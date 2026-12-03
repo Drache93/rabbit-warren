@@ -3,6 +3,7 @@ import path from 'node:path'
 import os from 'node:os'
 import { spawnSync } from 'node:child_process'
 import { makeRepoSlug as slugFor } from './storage.js'
+import { atomicCopy } from './fsutil.js'
 
 const SKIP_DIRS = new Set(['.git', '.cache', 'node_modules'])
 // Inside packages, bin/ and nested node_modules hold real files too, and a stash
@@ -77,6 +78,7 @@ export function captureModified(nodeModulesPath) {
   if (!fs.existsSync(nodeModulesPath)) return []
 
   const modified = []
+  const installTime = installTimes()
 
   const entries = fs.readdirSync(nodeModulesPath, { withFileTypes: true })
   for (const entry of entries) {
@@ -87,7 +89,7 @@ export function captureModified(nodeModulesPath) {
     const files = walkFiles(pkgDir, nodeModulesPath, SKIP_PKG_DIRS)
     for (const relPath of files) {
       const fullPath = path.join(nodeModulesPath, relPath)
-      if (!isModified(fullPath)) continue
+      if (!isModified(fullPath, installTime)) continue
 
       modified.push({ package: pkgDir, file: relPath })
     }
@@ -110,19 +112,43 @@ export function restoreModifiedFiles(srcDir, nodeModulesPath) {
   const files = walkFiles(srcDir, srcDir, SKIP_PKG_DIRS)
   for (const relPath of files) {
     const src = path.join(srcDir, relPath)
-    const dest = path.join(nodeModulesPath, relPath)
-    fs.mkdirSync(path.dirname(dest), { recursive: true })
-    fs.copyFileSync(src, dest)
+    atomicCopy(src, path.join(nodeModulesPath, relPath))
   }
 }
 
-function isModified(path) {
+// Edited since install? Two signals, since editors save in two ways:
+// - in place: the inode's ctime moves past its birth (2s grace for the install)
+// - write-then-rename: a new inode, so ctime ~ birth; but its mtime is after
+//   the package was installed, while installed files keep the old mtime from
+//   the tarball/store. The install time is the package.json's ctime.
+function isModified(file, installTime) {
   try {
-    const stat = fs.statSync(path)
-    return stat.ctimeMs > stat.birthtimeMs + 2000 // grace period for fs write
-  } catch (err) {
+    const stat = fs.statSync(file)
+    if (stat.ctimeMs > stat.birthtimeMs + 2000) return true
+    const installed = installTime(file)
+    return installed !== null && stat.mtimeMs > installed + 1000
+  } catch {
     return false
   }
+}
+
+// ctime of the package.json of the package a file belongs to (cached per dir)
+function installTimes() {
+  const cache = new Map()
+  const lookup = (dir) => {
+    if (cache.has(dir)) return cache.get(dir)
+    let t = null
+    if (path.basename(dir) !== 'node_modules' && dir !== path.dirname(dir)) {
+      try {
+        t = fs.statSync(path.join(dir, 'package.json')).ctimeMs
+      } catch {
+        t = lookup(path.dirname(dir))
+      }
+    }
+    cache.set(dir, t)
+    return t
+  }
+  return (file) => (path.basename(file) === 'package.json' ? null : lookup(path.dirname(file)))
 }
 
 // ---------------------------------------------------------------------------
@@ -260,7 +286,7 @@ export function applyModuleDiff(patch, nodeModulesPath, rel) {
       res = spawnSync('git', ['apply', '--binary', '-C1', '-'], { cwd: tmp, input: patch })
     }
     if (res.status !== 0) return false
-    fs.copyFileSync(path.join(tmp, rel), file)
+    atomicCopy(path.join(tmp, rel), file)
     return true
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })

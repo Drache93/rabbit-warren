@@ -1,5 +1,7 @@
 import path from 'node:path'
-import { command, arg, summary } from 'paparam'
+import { command, arg, flag, summary } from 'paparam'
+import { printJSON, fail } from '../lib/report.js'
+import { wrnError } from '../lib/errors.js'
 import { bold, cyan, gray, red } from '../lib/color.js'
 import { initStorageDir } from '../lib/config.js'
 import { getRepoRoot } from '../lib/git.js'
@@ -16,14 +18,13 @@ export const untrackCmd = command(
   'untrack',
   summary('Remove a repo, file, or folder from the current session'),
   arg('<path>', 'Path to untrack'),
+  flag('--json', 'Output result as JSON'),
   (cmd) => {
+    const json = !!cmd.flags.json
     initStorageDir(cmd)
     try {
       const session = activeSession()
-      if (!session) {
-        console.log(`\n  ${gray('No active session.')}\n`)
-        return
-      }
+      if (!session) throw wrnError('NO_SESSION', 'No active session.')
 
       const targetPath = path.resolve(cmd.args.path)
       const sessionData = readSession(session)
@@ -38,28 +39,23 @@ export const untrackCmd = command(
       if (repoRoot) {
         const slug = makeRepoSlug(repoRoot)
         if (!sessionData?.repos[slug]) {
-          console.log(
-            `\n  ${gray('Repo')} ${bold(slug)} ${gray('is not tracked in session')} ${cyan(session)}.\n`
-          )
-          return
+          throw wrnError('NOT_TRACKED', `Repo ${slug} is not tracked in session ${session}.`)
         }
         deleteStash(getSessionStashDir(session, slug))
         removeRepo(session, slug)
+        if (json) return printJSON({ session, untracked: { repo: slug, path: repoRoot } })
         console.log(`\n  ${red('−')} ${bold('Untracked repo')} ${cyan(slug)}\n`)
       } else {
         const matched = sessionData?.extras?.find((e) => e.originalPath === targetPath)
         if (!matched) {
-          console.log(
-            `\n  ${gray('Path')} ${bold(targetPath)} ${gray('is not tracked in session')} ${cyan(session)}.\n`
-          )
-          return
+          throw wrnError('NOT_TRACKED', `${targetPath} is not tracked in session ${session}.`)
         }
         removeExtra(session, targetPath)
+        if (json) return printJSON({ session, untracked: { path: targetPath } })
         console.log(`\n  ${red('−')} ${bold('Untracked')} ${cyan(targetPath)}\n`)
       }
     } catch (err) {
-      console.error(`\n  ${bold('\x1b[31mError:\x1b[0m')} ${err.message}\n`)
-      process.exit(1)
+      fail(cmd, err)
     }
   }
 )

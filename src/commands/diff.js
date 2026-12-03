@@ -1,6 +1,8 @@
 import path from 'node:path'
 import fs from 'node:fs'
-import { arg, command, summary } from 'paparam'
+import { arg, command, flag, summary } from 'paparam'
+import { printJSON, fail } from '../lib/report.js'
+import { wrnError } from '../lib/errors.js'
 import { bold, gray } from '../lib/color.js'
 import { initStorageDir } from '../lib/config.js'
 import { activeSession, getSessionStashDir, readSession } from '../lib/sessions.js'
@@ -11,16 +13,16 @@ export const diffCmd = command(
   'diff',
   summary('Compare stashed files with current state'),
   arg('[path]', 'Filter to files matching this path'),
+  flag('--json', 'Output as JSON: per repo, the stashed patch and the stashed file lists'),
   async (cmd) => {
+    const json = !!cmd.flags.json
+    const repos = []
     initStorageDir(cmd)
     try {
       const targetPath = cmd.args.path
       const name = activeSession()
 
-      if (!name) {
-        console.log(`\n  ${gray('No active session.')}\n`)
-        return
-      }
+      if (!name) throw wrnError('NO_SESSION', 'No active session.')
 
       const session = readSession(name)
 
@@ -32,16 +34,25 @@ export const diffCmd = command(
 
         // Git-tracked changes: the patch is already a diff, just print it
         const patch = fs.readFileSync(path.join(stashDir, 'git.patch'), 'utf8')
-        if (patch.trim()) {
-          const section = targetPath ? extractPatchSection(patch, targetPath) : patch
-          if (section) process.stdout.write(section)
-        }
+        const section = patch.trim()
+          ? targetPath
+            ? extractPatchSection(patch, targetPath)
+            : patch
+          : ''
+        if (section && !json) process.stdout.write(section)
 
         // Untracked files: stashed copy vs current (or /dev/null if file is gone)
         const untrackedDir = path.join(stashDir, 'untracked')
         const untracked = targetPath
           ? stashed.untracked.filter((f) => f.includes(targetPath))
           : stashed.untracked
+        const modules = targetPath
+          ? stashed.modules.filter((m) => m.includes(targetPath))
+          : stashed.modules
+        if (json) {
+          repos.push({ repo: repoSlug, path: repoPath, patch: section, untracked, modules })
+          continue
+        }
         for (const relPath of untracked) {
           const currentFile = path.join(repoPath, relPath)
           const stashedFile = path.join(untrackedDir, relPath)
@@ -49,9 +60,6 @@ export const diffCmd = command(
         }
 
         // node_modules modified: current vs stashed copy
-        const modules = targetPath
-          ? stashed.modules.filter((m) => m.includes(targetPath))
-          : stashed.modules
         for (const m of modules) {
           const currentFile = path.join(repoPath, 'node_modules', m)
           const stashedFile = path.join(stashDir, 'node_modules', 'modified', m)
@@ -59,10 +67,10 @@ export const diffCmd = command(
         }
       }
 
+      if (json) return printJSON({ session: name, repos })
       console.log()
     } catch (err) {
-      console.error(`\n  ${bold('\x1b[31mError:\x1b[0m')} ${err.message}\n`)
-      process.exit(1)
+      fail(cmd, err)
     }
   }
 )

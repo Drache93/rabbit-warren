@@ -4,7 +4,12 @@ import { bold, cyan, green, yellow, red, gray, dim } from '../lib/color.js'
 import { initStorageDir } from '../lib/config.js'
 import { wrnError } from '../lib/errors.js'
 import { fail, wantsJSON } from '../lib/report.js'
-import { mostRecentSession, readSession, getSessionStashDir } from '../lib/sessions.js'
+import {
+  mostRecentSession,
+  readSession,
+  getSessionStashDir,
+  validateSessionName
+} from '../lib/sessions.js'
 
 export const showCmd = command(
   'show',
@@ -17,8 +22,7 @@ export const showCmd = command(
       const name = cmd.args.name || mostRecentSession()?.name
       if (!name) throw wrnError('SESSION_NOT_FOUND', 'No sessions found.')
 
-      if (/[/\\]/.test(name)) throw new Error('Name cannot contain path separators.')
-      if (/[<>:"|?*\x00-\x1f]/.test(name)) throw new Error('Name contains invalid characters.')
+      validateSessionName(name)
 
       const session = readSession(name)
       if (!session) throw wrnError('SESSION_NOT_FOUND', `Session "${name}" not found`)
@@ -50,8 +54,19 @@ export const showCmd = command(
       }
 
       if (wantsJSON(cmd)) {
-        const field = typeof cmd.flags.json === 'string' ? cmd.flags.json : null
-        const out = field ? fullOutput[field] : fullOutput
+        // --json repos or --json name,repos
+        const fields = jsonFields()
+        for (const f of fields) {
+          if (!(f in fullOutput)) {
+            throw wrnError(
+              'UNKNOWN_FIELD',
+              `Unknown field "${f}". Fields: ${Object.keys(fullOutput).join(', ')}`
+            )
+          }
+        }
+        let out = fullOutput
+        if (fields.length === 1) out = fullOutput[fields[0]]
+        else if (fields.length > 1) out = Object.fromEntries(fields.map((f) => [f, fullOutput[f]]))
         console.log(JSON.stringify(out, null, 2))
         return
       }
@@ -83,6 +98,20 @@ export const showCmd = command(
     }
   }
 )
+
+// --json name --json repos (gh style), or --json name,repos. paparam keeps
+// only the last value of a repeated flag, so read them from argv.
+function jsonFields() {
+  const argv = process.argv
+  const fields = []
+  argv.forEach((a, i) => {
+    let v = null
+    if (a.startsWith('--json=')) v = a.slice(7)
+    else if (a === '--json' && argv[i + 1] && !argv[i + 1].startsWith('-')) v = argv[i + 1]
+    if (v) fields.push(...v.split(',').filter(Boolean))
+  })
+  return fields
+}
 
 function printRepo(repoSlug, meta, stashed) {
   const date = new Date(meta.timestamp).toLocaleString()

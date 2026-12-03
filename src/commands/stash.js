@@ -6,7 +6,9 @@ import {
   setActiveSession,
   getSessionStashDir,
   registerRepo,
-  repoSlugFor
+  repoSlugFor,
+  captureExtras,
+  validateSessionName
 } from '../lib/sessions.js'
 import { makeRepoSlug } from '../lib/storage.js'
 import { getRepoRoot } from '../lib/git.js'
@@ -23,11 +25,12 @@ export const stashCmd = command(
   (cmd) => {
     initStorageDir(cmd)
     try {
-      const name = cmd.args.name || activeSession() || 'default'
+      const name = validateSessionName(cmd.args.name || activeSession() || 'default')
       const repoRoot = getRepoRoot()
       const slug = repoSlugFor(name, repoRoot, makeRepoSlug)
       const stashDir = getSessionStashDir(name, slug)
 
+      let extrasErrors = []
       const { meta } = recapture(slug, repoRoot, stashDir, name, {
         clean: true,
         deep: !!cmd.flags.deep,
@@ -35,6 +38,8 @@ export const stashCmd = command(
         onSaved: () => {
           registerRepo(name, slug, repoRoot)
           setActiveSession(name)
+          // Tracked extra files/folders: save what they hold now
+          extrasErrors = captureExtras(name)
         }
       })
 
@@ -45,7 +50,8 @@ export const stashCmd = command(
           path: repoRoot,
           branch: meta.branch,
           base: meta.base,
-          stats: meta.stats
+          stats: meta.stats,
+          ...(extrasErrors.length && { extrasErrors })
         })
       }
 
@@ -59,6 +65,9 @@ export const stashCmd = command(
       )
       if (meta.stats.deepDeps) {
         console.log(`    ${gray('deep')}      ${meta.stats.deepDeps} transitive deps`)
+      }
+      for (const e of extrasErrors) {
+        console.log(`    ${yellow('!')} ${gray('extra not saved: ' + e)}`)
       }
       console.log(`\n  ${gray('Working directory is now clean.')}\n`)
     } catch (err) {
