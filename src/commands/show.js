@@ -48,7 +48,8 @@ export const showCmd = command(
           changes: stashed?.changes,
           untracked: stashed?.untracked,
           links: stashed?.links,
-          modules: stashed?.modules
+          modules: stashed?.modules,
+          moduleDiffs: stashed?.diffs
         })),
         extras: session.extras || []
       }
@@ -150,6 +151,12 @@ function printRepo(repoSlug, meta, stashed) {
     for (const filename of stashed.untracked) {
       console.log(`    ${yellow(filename)}`)
     }
+    console.log()
+  }
+
+  if (stashed.diffs && stashed.diffs.length > 0) {
+    console.log(`  ${green('Modules (as diffs)')}`)
+    for (const filename of stashed.diffs) console.log(`    ${yellow(filename)}`)
     console.log()
   }
 

@@ -186,9 +186,19 @@ export function captureExtras(sessionName) {
 export function restoreExtras(sessionName, { keep = false } = {}) {
   const extrasDir = getExtrasDir(sessionName)
   if (!fs.existsSync(extrasDir)) return
+  // Only extras the session lists, whatever else the directory holds
+  const listed = new Set(((readSession(sessionName) || {}).extras || []).map((e) => e.originalPath))
   const entries = fs
     .readdirSync(extrasDir, { withFileTypes: true })
     .filter((e) => e.isDirectory() && !e.name.includes('.new-'))
+    .filter((e) => {
+      try {
+        const meta = JSON.parse(fs.readFileSync(path.join(extrasDir, e.name, 'meta.json'), 'utf8'))
+        return listed.has(meta.originalPath)
+      } catch {
+        return false
+      }
+    })
   // Copy everything before deleting anything, so a failure part-way loses nothing
   for (const entry of entries) {
     const extraDir = path.join(extrasDir, entry.name)
