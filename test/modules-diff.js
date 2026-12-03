@@ -120,18 +120,27 @@ test('a restore that fails part-way rolls the checkout back', (t) => {
   fs.writeFileSync(path.join(repo, 'new.txt'), 'untracked\n')
   const { stashDir } = stash('md-rollback')
   // A snapshot file that fails to load after the patch was already applied
-  const links = path.join(stashDir, 'node_modules/links.json')
-  const saved = fs.readFileSync(links)
-  fs.writeFileSync(links, '{ not json')
+  const diffs = path.join(stashDir, 'node_modules/diffs.json')
+  const saved = fs.readFileSync(diffs)
+  fs.writeFileSync(diffs, '{ not json')
+
+  // With `untracked: false`, the user's own untracked files must survive
+  const config = path.join(tmpHome, 'config.json')
+  fs.writeFileSync(config, '{ "untracked": false }')
+  process.env.WRN_CONFIG = config
+  fs.writeFileSync(path.join(repo, 'mine.txt'), 'keep me\n')
 
   const res = restoreSession('md-rollback')
   t.is(res.failed, 1)
   t.ok(/rolled back/.test(mine(res).error), mine(res).error)
   t.is(fs.readFileSync(path.join(repo, 'app.js'), 'utf8'), 'app\n', 'tracked change undone')
-  t.absent(fs.existsSync(path.join(repo, 'new.txt')), 'untracked file removed')
+  t.absent(fs.existsSync(path.join(repo, 'new.txt')), 'untracked file from the restore removed')
+  t.ok(fs.existsSync(path.join(repo, 'mine.txt')), "the user's untracked file kept")
   t.ok(readSession('md-rollback'), 'snapshot kept for a retry')
+  fs.rmSync(path.join(repo, 'mine.txt'))
+  delete process.env.WRN_CONFIG
 
-  fs.writeFileSync(links, saved)
+  fs.writeFileSync(diffs, saved)
   t.is(restoreSession('md-rollback').failed, 0, 'retry works')
   t.is(fs.readFileSync(path.join(repo, 'app.js'), 'utf8'), 'changed\n')
   execSync('git checkout -- . && git clean -fdq', { cwd: repo })

@@ -49,6 +49,14 @@ export const swapCmd = command(
         }
       }
 
+      const failedSaves = saved.filter((s) => !s.ok)
+      if (failedSaves.length) {
+        throw wrnError(
+          failedSaves[0].code || 'SAVE_FAILED',
+          `Could not save session "${current}", so not switching: ` +
+            failedSaves.map((s) => `${s.repoPath}: ${s.error}`).join('; ')
+        )
+      }
       const extrasErrors = captureExtras(current)
       for (const e of extrasErrors) log(`    ${red('!')} ${gray('extra not saved: ' + e)}`)
 

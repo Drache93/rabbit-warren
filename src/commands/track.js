@@ -15,6 +15,7 @@ import {
 import { initStorageDir } from '../lib/config.js'
 import { trackModuleFile } from '../lib/modules.js'
 import { printJSON, fail } from '../lib/report.js'
+import { wrnError } from '../lib/errors.js'
 
 // The repo whose node_modules holds `file` (a real file, not one reached
 // through a linked package, which belongs to its own repo)
@@ -54,6 +55,14 @@ export const trackCmd = command(
           `\n  ${green('+')} ${res.already ? bold('Original already saved for') : bold('Saved original of')} ${dim('node_modules/' + res.file)}\n`
         )
         return
+      }
+
+      if (target.split(path.sep).includes('node_modules')) {
+        throw wrnError(
+          'UNSUPPORTED_PATH',
+          `${target} is in a node_modules that wrn doesn't snapshot: only the node_modules at ` +
+            "the root of a git repo is (not a workspace package's own node_modules)"
+        )
       }
 
       const session = activeSession()
