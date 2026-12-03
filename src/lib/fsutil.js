@@ -8,9 +8,11 @@ const inside = (child, parent) => {
 }
 
 // base/rel for a path read from a snapshot (which may come from an imported
-// archive): rel must be relative without `..`, and must not lead out of base
-// through a symlink that already exists (e.g. one the restore just created).
-export function safeJoin(base, rel) {
+// archive): rel must be relative without `..`, and the result must stay
+// inside `root` (the repo, or the dep being restored) once symlinks are
+// resolved. Checked against root, not base: base itself may be a symlink
+// (e.g. a node_modules link the restore just created from untracked files).
+export function safeJoin(base, rel, root = base) {
   if (
     typeof rel !== 'string' ||
     !rel ||
@@ -21,13 +23,17 @@ export function safeJoin(base, rel) {
     throw wrnError('UNSAFE_PATH', `Refusing unsafe path in snapshot: ${JSON.stringify(rel)}`)
   }
   const dest = path.join(base, rel)
-  if (!fs.existsSync(base)) return dest
+  assertInside(root, dest)
+  return dest
+}
+
+// The nearest existing ancestor of dest, symlinks resolved, is inside root
+export function assertInside(root, dest) {
   let dir = path.dirname(dest)
   while (!fs.existsSync(dir) && dir !== path.dirname(dir)) dir = path.dirname(dir)
-  if (!inside(fs.realpathSync(dir), fs.realpathSync(base))) {
-    throw wrnError('UNSAFE_PATH', `Refusing to write ${rel}: it leads outside ${base}`)
+  if (!inside(fs.realpathSync(dir), fs.realpathSync(root))) {
+    throw wrnError('UNSAFE_PATH', `Refusing to write ${dest}: it leads outside ${root}`)
   }
-  return dest
 }
 
 // A node_modules package name: `name` or `@scope/name`

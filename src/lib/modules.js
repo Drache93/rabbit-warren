@@ -3,7 +3,7 @@ import path from 'node:path'
 import os from 'node:os'
 import { spawnSync } from 'node:child_process'
 import { makeRepoSlug as slugFor } from './storage.js'
-import { atomicCopy, safeJoin, validPackageName } from './fsutil.js'
+import { atomicCopy, safeJoin, validPackageName, assertInside } from './fsutil.js'
 import { wrnError } from './errors.js'
 
 const SKIP_DIRS = new Set(['.git', '.cache', 'node_modules'])
@@ -72,7 +72,7 @@ export function captureLinks(nodeModulesPath) {
 
 // `from`/`to`: the checkout the snapshot came from and the one being restored
 // into; absolute targets inside the old checkout are moved over
-export function restoreLinks(links, nodeModulesPath, { from = null, to = null } = {}) {
+export function restoreLinks(links, nodeModulesPath, { from = null, to = null, root } = {}) {
   for (const link of links) {
     if (!validPackageName(link.package)) {
       throw wrnError('UNSAFE_PATH', `Refusing invalid package name ${JSON.stringify(link.package)}`)
@@ -85,6 +85,7 @@ export function restoreLinks(links, nodeModulesPath, { from = null, to = null } 
       if (!rel.startsWith('..') && !path.isAbsolute(rel)) target = path.join(to, rel)
     }
     const linkPath = path.join(nodeModulesPath, pkg)
+    assertInside(root || path.dirname(nodeModulesPath), linkPath)
     try {
       fs.rmSync(linkPath, { recursive: true, force: true })
     } catch {}
@@ -126,12 +127,18 @@ export function copyModifiedFiles(relPaths, nodeModulesPath, destDir) {
   }
 }
 
-export function restoreModifiedFiles(srcDir, nodeModulesPath) {
+// root: what every write must stay inside (default: the project that owns
+// this node_modules)
+export function restoreModifiedFiles(
+  srcDir,
+  nodeModulesPath,
+  root = path.dirname(nodeModulesPath)
+) {
   if (!fs.existsSync(srcDir)) return
   const files = walkFiles(srcDir, srcDir, SKIP_PKG_DIRS)
   for (const relPath of files) {
     const src = path.join(srcDir, relPath)
-    atomicCopy(src, safeJoin(nodeModulesPath, relPath))
+    atomicCopy(src, safeJoin(nodeModulesPath, relPath, root))
   }
 }
 
@@ -170,11 +177,13 @@ function installTimes() {
     const dir = pkgDir(path.dirname(file))
     if (!dir) return null
     if (!cache.has(dir)) {
+      // Every file of the package (not its nested node_modules): an edit only
+      // moves the edited file's ctime, so unless every file was edited the
+      // oldest one dates the install
       let min = Infinity
-      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-        if (!e.isFile()) continue
+      for (const rel of walkFiles(dir, dir)) {
         try {
-          min = Math.min(min, fs.statSync(path.join(dir, e.name)).ctimeMs)
+          min = Math.min(min, fs.statSync(path.join(dir, rel)).ctimeMs)
         } catch {}
       }
       cache.set(dir, min === Infinity ? null : min)
@@ -340,7 +349,7 @@ export function moduleDiff(base, current, rel) {
 // Applies a stored diff to the installed file. Returns false (file untouched)
 // when it doesn't fit the installed version.
 export function applyModuleDiff(patch, nodeModulesPath, rel) {
-  const file = safeJoin(nodeModulesPath, rel)
+  const file = safeJoin(nodeModulesPath, rel, path.dirname(nodeModulesPath))
   if (!fs.existsSync(file)) return false
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wrn-apply-'))
   try {

@@ -272,6 +272,21 @@ export function restore(
   const deepMeta = fs.existsSync(deepPath)
     ? JSON.parse(fs.readFileSync(path.join(deepPath, 'meta.json'), 'utf8'))
     : []
+  // --deep paths must be packages this snapshot links to (directly or via an
+  // earlier dep), never an arbitrary directory
+  const allowedDeps = new Set(savedLinks.map((l) => l.target))
+  for (const { depPath, depSlug } of deepMeta) {
+    if (!allowedDeps.has(depPath) || !/^[\w.-]+$/.test(String(depSlug))) {
+      throw wrnError(
+        'UNSAFE_PATH',
+        `Refusing linked dep ${JSON.stringify(depPath)}: not linked here`
+      )
+    }
+    const depLinksFile = path.join(deepPath, depSlug, 'links.json')
+    if (fs.existsSync(depLinksFile)) {
+      for (const l of JSON.parse(fs.readFileSync(depLinksFile, 'utf8'))) allowedDeps.add(l.target)
+    }
+  }
   for (const { depPath, depSlug } of deepMeta) {
     const depDir = path.join(deepPath, depSlug)
     const linksFile = path.join(depDir, 'links.json')
@@ -322,10 +337,10 @@ export function restore(
 
     const links = JSON.parse(fs.readFileSync(path.join(dir, 'node_modules', 'links.json'), 'utf8'))
     if (links.length > 0) {
-      restoreLinks(links, nodeModulesPath, { from: meta.repoPath, to: repoRoot })
+      restoreLinks(links, nodeModulesPath, { from: meta.repoPath, to: repoRoot, root: repoRoot })
     }
 
-    restoreModifiedFiles(path.join(dir, 'node_modules', 'modified'), nodeModulesPath)
+    restoreModifiedFiles(path.join(dir, 'node_modules', 'modified'), nodeModulesPath, repoRoot)
     conflicts = [...conflicts, ...restoreModuleDiffs(dir, nodeModulesPath)]
 
     {
@@ -335,9 +350,9 @@ export function restore(
         const linksFile = path.join(depDir, 'links.json')
         if (fs.existsSync(linksFile)) {
           const depLinks = JSON.parse(fs.readFileSync(linksFile, 'utf8'))
-          if (depLinks.length > 0) restoreLinks(depLinks, depNm)
+          if (depLinks.length > 0) restoreLinks(depLinks, depNm, { root: depPath })
         }
-        restoreModifiedFiles(path.join(depDir, 'modified'), depNm)
+        restoreModifiedFiles(path.join(depDir, 'modified'), depNm, depPath)
       }
     }
   } catch (err) {
@@ -651,6 +666,30 @@ export function exportSession(sessionName, outputPath) {
 // unless withExtras: they name absolute paths on this machine (e.g. a crafted
 // export could overwrite ~/.bashrc on the next pop). Returns the session and
 // the extras that were left out.
+// The only symlinks a snapshot holds are the repo's own untracked symlinks,
+// and those never sit where a restore would later write through them
+// (node_modules, .git). Anything else in an archive is refused.
+function validateArchive(dir) {
+  const walk = (abs, rel) => {
+    for (const e of fs.readdirSync(abs, { withFileTypes: true })) {
+      const r = rel ? rel + '/' + e.name : e.name
+      const parts = r.split('/')
+      const inUntracked = parts.length > 2 && parts[1] === 'untracked'
+      if (inUntracked && ['node_modules', '.git'].includes(parts[2])) {
+        throw new Error(`Invalid session archive: untracked file under ${parts[2]}: ${r}`)
+      }
+      if (e.isSymbolicLink()) {
+        if (!inUntracked) throw new Error(`Invalid session archive: unexpected symlink ${r}`)
+      } else if (e.isDirectory()) {
+        walk(path.join(abs, e.name), r)
+      } else if (!e.isFile()) {
+        throw new Error(`Invalid session archive: unexpected entry ${r}`)
+      }
+    }
+  }
+  walk(dir, '')
+}
+
 export function importSession(tarPath, { withExtras = false } = {}) {
   const sessionsDir = getSessionsDir()
   // Next to the sessions, not in /tmp: rename can't cross filesystems
@@ -668,15 +707,19 @@ export function importSession(tarPath, { withExtras = false } = {}) {
     const imported = path.join(tempDir, sessionName)
     const session = JSON.parse(fs.readFileSync(path.join(imported, 'session.json'), 'utf8'))
     if (session.name !== sessionName) throw new Error('Invalid session archive')
-    for (const slug of Object.keys(session.repos || {})) validateRepoSlug(slug)
-    for (const r of Object.values(session.repos || {})) validateRepoSlug(r.repoSlug)
+    for (const [key, r] of Object.entries(session.repos || {})) {
+      validateRepoSlug(key)
+      if (!r || r.repoSlug !== key) throw new Error('Invalid session archive: repo id mismatch')
+    }
+    validateArchive(imported)
     if (!withExtras) {
       // Files outside the repos: extras and linked deps (--deep) name absolute
       // paths, from another machine
       skippedExtras = (session.extras || []).map((e) => e.originalPath)
       session.extras = []
       fs.rmSync(path.join(imported, '__extras__'), { recursive: true, force: true })
-      for (const slug of Object.keys(session.repos || {})) {
+      // Every directory, not just the listed repos
+      for (const slug of fs.readdirSync(imported)) {
         const deep = path.join(imported, slug, 'deep')
         if (fs.existsSync(deep)) {
           skippedExtras.push(`${slug}: linked deps (--deep)`)
