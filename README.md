@@ -35,7 +35,7 @@ wrn swap <name>        # save current session, switch to another
 wrn list               # list all sessions
 wrn show [name]        # inspect a session's contents
 wrn status             # show current session and tracked repos
-wrn session            # print current session name
+wrn session [name]     # print the current session, or switch to <name> (--clear to unset)
 wrn diff [path]        # compare stashed files with current state
 
 # Manage
@@ -43,6 +43,7 @@ wrn drop [name]        # delete session without restoring
 wrn drop [name] --repo <path>  # drop one repo's snapshot, keep the rest
 wrn clean              # reset working directory, no save
 wrn track [path]       # add a repo, file, or folder to current session
+                       # (a node_modules file: save its original before you edit it)
 wrn untrack <path>     # remove from current session
 wrn checkout <session> <path>  # apply a specific file from a session
 
@@ -132,16 +133,22 @@ Snapshots record the repo's root commit, so when the original path is gone `pop`
 
 ## What gets stashed
 
-| Thing                            | How                                      |
-| -------------------------------- | ---------------------------------------- |
-| Tracked file changes             | `git diff HEAD` patch                    |
-| Untracked files                  | copied and removed from working dir      |
-| Symlinked packages               | symlink targets saved as JSON            |
-| Hand-edited `node_modules` files | individual files copied (no full copies) |
+| Thing                            | How                                                                       |
+| -------------------------------- | ------------------------------------------------------------------------- |
+| Tracked file changes             | `git diff HEAD` patch                                                     |
+| Untracked files                  | copied and removed from working dir                                       |
+| Symlinked packages               | symlink targets saved as JSON                                             |
+| Hand-edited `node_modules` files | a diff, if `wrn track` saved the original first; otherwise the whole file |
 
 Sessions live at `~/.rabbit-warren/sessions/<name>/` — outside the repo, safe from git. One subdirectory per tracked repo plus a `session.json` index.
 
 ---
+
+### Editing `node_modules`
+
+Run `wrn track node_modules/<pkg>/<file>` before editing a file in `node_modules`. It saves the original, together with the package version. A stash then stores only your diff, and a restore applies it to whatever version is installed by then, so an upgrade in between isn't undone. If the diff no longer fits, the file is left as installed, listed under `conflicts`, and the snapshot is kept. Files you didn't track, or whose package version changed since tracking, are stored whole as before. Nothing is ever downloaded.
+
+If a restore fails part-way, the checkout is rolled back to the clean state it was in, and the snapshot is kept for a retry.
 
 ## Notes
 

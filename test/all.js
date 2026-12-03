@@ -13,6 +13,7 @@ async function runTests() {
   await import('./export-import.js')
   await import('./safety.js')
   await import('./worktrees.js')
+  await import('./modules-diff.js')
 
   test.resume()
 }
